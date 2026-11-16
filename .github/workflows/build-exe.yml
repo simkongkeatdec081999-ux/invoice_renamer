@@ -1,0 +1,44 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:        # run by hand: Actions tab -> Build Windows EXE -> Run workflow
+  push:
+    tags: ["v*"]            # or push a tag like v1.0.0 to also publish a Release
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Tesseract OCR
+        run: choco install tesseract --no-progress -y
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build exe
+        run: python build_exe.py
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\InvoiceRenamer -DestinationPath InvoiceRenamer-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InvoiceRenamer-windows
+          path: InvoiceRenamer-windows.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: InvoiceRenamer-windows.zip
