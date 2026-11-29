@@ -18,6 +18,7 @@ Rules for the sheet
 import argparse
 import copy
 import datetime as dt
+import functools
 import os
 import re
 import sys
@@ -51,6 +52,7 @@ DATE_COLS = (5, 7, 12, 25, 26)
 # 1. Reading pages (text layer first, OCR for scanned pages)
 # ----------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=1)      # looked up once, not for every page
 def _find_tools():
     """Return (poppler_bin_folder or None, tesseract_exe or None). Uses PATH first, then common places."""
     import glob
