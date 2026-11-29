@@ -2,9 +2,13 @@
 
 Streamlit version of the old Flask dashboard. The reading and Excel logic is unchanged (customs_to_excel.py).
 """
+import concurrent.futures as cf
+import contextlib
 import hashlib
+import json
 import os
 import tempfile
+import time
 
 import pandas as pd
 import streamlit as st
@@ -81,6 +85,25 @@ def num(v) -> float:
         return 0.0
 
 
+@contextlib.contextmanager
+def single_thread_ocr():
+    """Run each Tesseract on 1 CPU thread. Several Tesseracts at once, each using many threads, fight over the CPU."""
+    old = os.environ.get("OMP_THREAD_LIMIT")
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("OMP_THREAD_LIMIT", None)
+        else:
+            os.environ["OMP_THREAD_LIMIT"] = old
+
+
+def file_workers() -> int:
+    """How many PDFs are read at the same time (each PDF also reads its pages in parallel)."""
+    return max(1, min(3, (os.cpu_count() or 2) // 2))
+
+
 def extract_pdf(name: str, data: bytes) -> dict:
     with tempfile.TemporaryDirectory(prefix="customs_") as d:
         path = os.path.join(d, "input.pdf")
@@ -114,10 +137,72 @@ def tools_status() -> dict:
 # ---------------------------------------------------------------------------------------------
 # Screen
 # ---------------------------------------------------------------------------------------------
+_fragment = getattr(st, "fragment", None) or (lambda f: f)      # old Streamlit: plain function
+
+
 def _reset():
     for k in list(st.session_state.keys()):
-        if k.startswith("cust_ed_") or k == "cust_results":
+        if k.startswith("cust_ed_") or k in ("cust_results", "cust_xlsx"):
             st.session_state.pop(k, None)
+
+
+@_fragment
+def _review(results, entries, tpl_name, tpl_bytes):
+    """Review table + download. A fragment: editing a cell reruns only this part, not the uploaders and file list."""
+    st.markdown("**3. Review and download**")
+    done = [(h, results[h]["blk"]) for h, _, _ in entries
+            if h in results and "blk" in results[h] and results[h]["blk"]["rows"]]
+    tiles = st.container()
+    if not done:
+        st.info("Rows appear here after extraction. Every cell is editable.")
+        return
+
+    blocks, n_rows, usd, nw, gw, warns = [], 0, 0.0, 0.0, 0.0, 0
+    for h, blk in done:
+        rows = blk["rows"]
+        decl = _text(rows[0].get(6))
+        st.markdown(f"**{blk['file']}**" + (f"  ·  {decl}" if decl else ""))
+        st.caption(f"{len(rows)} row{'s' if len(rows) > 1 else ''}, one blank row follows in Excel")
+        if blk.get("warnings"):
+            for w in blk["warnings"]:
+                st.warning(w)
+        else:
+            st.success("No warnings. Totals match.")
+        edited = st.data_editor(
+            rows_to_df(rows), hide_index=True, num_rows="fixed", key=f"cust_ed_{h}", **wide(),
+            column_config={HEAD[c]: st.column_config.TextColumn(
+                HEAD[c], help="Format YYYY-MM-DD" if c in DATE_COLS else None) for c in HEAD})
+        new_rows = apply_edits(rows, edited)
+        blocks.append({"rows": new_rows})
+        n_rows += len(new_rows)
+        warns += len(blk.get("warnings") or [])
+        for r in new_rows:
+            usd += num(r.get(16)); nw += num(r.get(21)); gw += num(r.get(22))
+
+    with tiles:
+        c = st.columns(5)
+        c[0].metric("PDFs read", len(done))
+        c[1].metric("Invoice rows", n_rows)
+        c[2].metric("Total USD", f"{usd:,.2f}")
+        c[3].metric("Net / gross kg", f"{nw:,.2f} / {gw:,.2f}")
+        c[4].metric("Warnings", warns)
+
+    # the Excel file is rebuilt only when the rows or the template really changed
+    key = hashlib.sha1(json.dumps(blocks, sort_keys=True, default=str).encode()
+                       + (hashlib.sha1(tpl_bytes).digest() if tpl_bytes else b"")).hexdigest()
+    cached = st.session_state.get("cust_xlsx")
+    if cached and cached[0] == key:
+        xlsx = cached[1]
+    else:
+        try:
+            xlsx = build_excel(blocks, tpl_bytes)
+        except Exception as e:
+            st.error(f"Could not build the Excel file: {e}")
+            return
+        st.session_state["cust_xlsx"] = (key, xlsx)
+    stem = tpl_name.rsplit(".", 1)[0] if tpl_name else "CDC_Export_Report"
+    st.download_button("⬇️ Download Excel", xlsx, file_name=f"{stem}_filled.xlsx", type="primary", key="cust_download",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def render():
@@ -133,15 +218,22 @@ def render():
                                 accept_multiple_files=True, key="cust_pdfs")
 
         results = st.session_state.setdefault("cust_results", {})
-        entries = []                                           # (hash, name, bytes) in upload order
+        hashes = st.session_state.setdefault("cust_hash", {})   # each upload is hashed once, not on every click
+        entries = []                                            # (hash, name, uploaded file) in upload order
         for f in pdfs or []:
-            data = f.getvalue()
-            entries.append((hashlib.sha1(data).hexdigest(), f.name, data))
+            fid = getattr(f, "file_id", None) or (f.name, f.size)
+            if fid not in hashes:
+                hashes[fid] = hashlib.sha1(f.getvalue()).hexdigest()
+            entries.append((hashes[fid], f.name, f))
         current = {h for h, _, _ in entries}
-        for h in list(results):                                # a removed upload also removes its result
+        for h in list(results):                                 # a removed upload also removes its result
             if h not in current:
                 results.pop(h)
-        pending = [e for e in entries if e[0] not in results or "error" in results[e[0]]]
+        pending, seen = [], set()
+        for e in entries:                                       # identical files are read only once
+            if e[0] not in seen and (e[0] not in results or "error" in results[e[0]]):
+                pending.append(e)
+            seen.add(e[0])
 
         b1, b2 = st.columns(2)
         run = b1.button(f"Extract data ({len(pending)})" if pending else "Extract data", type="primary",
@@ -151,17 +243,23 @@ def render():
             st.rerun()
 
         if run:
-            bar = st.progress(0.0)
-            for i, (h, name, data) in enumerate(pending, 1):
-                bar.progress((i - 1) / len(pending), text=f"Reading {name} ({i}/{len(pending)}) — scanned PDFs take longer")
-                try:
-                    results[h] = {"blk": extract_pdf(name, data)}
-                except Exception as e:                         # report any reading problem next to the file
-                    results[h] = {"error": f"Could not read this PDF: {e}"}
-                st.session_state.pop(f"cust_ed_{h}", None)
+            total, finished, t0 = len(pending), 0, time.time()
+            bar = st.progress(0.0, text=f"Reading {total} PDF(s), {file_workers()} at a time — scanned PDFs take longer")
+            with single_thread_ocr(), cf.ThreadPoolExecutor(max_workers=file_workers()) as pool:
+                futs = {pool.submit(extract_pdf, name, f.getvalue()): (h, name) for h, name, f in pending}
+                for fut in cf.as_completed(futs):
+                    h, name = futs[fut]
+                    try:
+                        results[h] = {"blk": fut.result()}
+                    except Exception as e:                      # report any reading problem next to the file
+                        results[h] = {"error": f"Could not read this PDF: {e}"}
+                    st.session_state.pop(f"cust_ed_{h}", None)
+                    finished += 1
+                    bar.progress(finished / total, text=f"{finished}/{total} read · last: {name} · {time.time() - t0:.0f}s")
             bar.empty()
+            st.session_state.pop("cust_xlsx", None)
 
-        for h, name, _ in entries:                             # status line per file
+        for h, name, _ in entries:                              # status line per file
             r = results.get(h)
             if r is None:
                 st.markdown(f"⏳ `{name}` — ready")
@@ -179,48 +277,4 @@ def render():
             st.caption("Only scanned PDFs need Tesseract and Poppler. Digital PDFs work without them.")
 
     with right:
-        st.markdown("**3. Review and download**")
-        done = [(h, results[h]["blk"]) for h, _, _ in entries if h in results and "blk" in results[h] and results[h]["blk"]["rows"]]
-        tiles = st.container()
-        if not done:
-            st.info("Rows appear here after extraction. Every cell is editable.")
-            return
-
-        blocks, n_rows, usd, nw, gw, warns = [], 0, 0.0, 0.0, 0.0, 0
-        for h, blk in done:
-            rows = blk["rows"]
-            decl = _text(rows[0].get(6))
-            st.markdown(f"**{blk['file']}**" + (f"  ·  {decl}" if decl else ""))
-            st.caption(f"{len(rows)} row{'s' if len(rows) > 1 else ''}, one blank row follows in Excel")
-            if blk.get("warnings"):
-                for w in blk["warnings"]:
-                    st.warning(w)
-            else:
-                st.success("No warnings. Totals match.")
-            edited = st.data_editor(
-                rows_to_df(rows), hide_index=True, num_rows="fixed", key=f"cust_ed_{h}", **wide(),
-                column_config={HEAD[c]: st.column_config.TextColumn(
-                    HEAD[c], help="Format YYYY-MM-DD" if c in DATE_COLS else None) for c in HEAD})
-            new_rows = apply_edits(rows, edited)
-            blocks.append({"rows": new_rows})
-            n_rows += len(new_rows)
-            warns += len(blk.get("warnings") or [])
-            for r in new_rows:
-                usd += num(r.get(16)); nw += num(r.get(21)); gw += num(r.get(22))
-
-        with tiles:
-            c = st.columns(5)
-            c[0].metric("PDFs read", len(done))
-            c[1].metric("Invoice rows", n_rows)
-            c[2].metric("Total USD", f"{usd:,.2f}")
-            c[3].metric("Net / gross kg", f"{nw:,.2f} / {gw:,.2f}")
-            c[4].metric("Warnings", warns)
-
-        try:
-            xlsx = build_excel(blocks, tpl_file.getvalue() if tpl_file else None)
-        except Exception as e:
-            st.error(f"Could not build the Excel file: {e}")
-            return
-        stem = tpl_file.name.rsplit(".", 1)[0] if tpl_file else "CDC_Export_Report"
-        st.download_button("⬇️ Download Excel", xlsx, file_name=f"{stem}_filled.xlsx", type="primary", key="cust_download",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        _review(results, entries, tpl_file.name if tpl_file else None, tpl_file.getvalue() if tpl_file else None)
