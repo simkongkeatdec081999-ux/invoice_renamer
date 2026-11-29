@@ -96,8 +96,50 @@ def check_tools():
     print("Only scanned PDFs need these two. Digital PDFs work without them.")
 
 
+KEY_PAGE_RE = re.compile(r"COMM\w{0,2}RCIAL\s+INV|PACK\w{0,2}NG\s+LIST|Tot\.?\s+Invoice\s+Amount", re.I)
+
+
+def _remove_lines(gray):
+    """Erase long table lines (box borders, double underlines under totals) that touch digits and spoil OCR."""
+    import numpy as np
+    import cv2
+    bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 35, 15)
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (80, 1))
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 80))
+    lines = cv2.add(cv2.morphologyEx(bw, cv2.MORPH_OPEN, hk), cv2.morphologyEx(bw, cv2.MORPH_OPEN, vk))
+    lines = cv2.dilate(lines, np.ones((3, 3), np.uint8))
+    return 255 - cv2.bitwise_and(bw, cv2.bitwise_not(lines))
+
+
+def _page_consistent(text):
+    """True when an invoice / packing list page adds up by itself (subtotals = grand total), so a second
+    reading is not needed. Declaration pages are never 'consistent': they are always read twice."""
+    try:
+        if not re.search(r"COMM\w{0,2}RCIAL\s+INV|PACK\w{0,2}NG\s+LIST", text, re.I):
+            return False
+        srows, n = _subtotal_rows(text), _n_sections(text)
+        if not n or len(srows) != n or any(r_[0] is None for r_ in srows):
+            return False
+        if re.search(r"PACK\w{0,2}NG\s+LIST", text, re.I):
+            m = re.search(r"GRAND\s*TOTAL:?[^\d\n]{0,6}(\d[\d,]*)[^\d\n]{0,6}(\d[\d,]*[.,]\d{2})[^\d\n]{0,6}(\d[\d,]*[.,]\d{2})", text)
+            if not m or any(len(r_[1]) != 2 for r_ in srows):
+                return False
+            return (sum(r_[0] for r_ in srows) == _num(m.group(1))
+                    and abs(sum(r_[1][0] for r_ in srows) - _money(m.group(2))) <= 0.011
+                    and abs(sum(r_[1][1] for r_ in srows) - _money(m.group(3))) <= 0.011)
+        m = re.search(r"GRAND TOTAL:?[^\d\n]*(?<![\d,.])([\d,]+)(?![\d,.])[^\d\n]+([\d,]+\.\d{2})", text)
+        if not m or any(len(r_[1]) != 1 for r_ in srows):
+            return False
+        return (sum(r_[0] for r_ in srows) == _num(m.group(1))
+                and abs(sum(r_[1][0] for r_ in srows) - _num(m.group(2))) <= 0.011)
+    except Exception:
+        return False
+
+
 def _ocr_page(pdf_path, page_no):
-    """OCR one page. Returns text. Two passes: normal, and with table lines removed."""
+    """OCR one page. Returns (text, alt). `alt` is a second, independent reading (table lines removed) of
+    invoice / packing list / declaration pages: the parser compares both readings, so one OCR slip no longer
+    decides a number."""
     import numpy as np
     import cv2
     import pytesseract
@@ -114,16 +156,13 @@ def _ocr_page(pdf_path, page_no):
                            f"Details: {e}")
     gray = np.array(img)
     text = pytesseract.image_to_string(gray, config="--psm 6")
+    alt = ""
     if "LIST OF CONTAINERS" in text.upper():
         # table borders confuse OCR: remove long lines and read again
-        bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 35, 15)
-        hk = cv2.getStructuringElement(cv2.MORPH_RECT, (80, 1))
-        vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 80))
-        lines = cv2.add(cv2.morphologyEx(bw, cv2.MORPH_OPEN, hk), cv2.morphologyEx(bw, cv2.MORPH_OPEN, vk))
-        lines = cv2.dilate(lines, np.ones((3, 3), np.uint8))
-        clean = 255 - cv2.bitwise_and(bw, cv2.bitwise_not(lines))
-        text += "\n" + pytesseract.image_to_string(clean, config="--psm 4")
-    return text
+        text += "\n" + pytesseract.image_to_string(_remove_lines(gray), config="--psm 4")
+    elif KEY_PAGE_RE.search(text) and not _page_consistent(text):
+        alt = pytesseract.image_to_string(_remove_lines(gray), config="--psm 6")
+    return text, alt
 
 
 def _ocr_header(pdf_path, page_no):
@@ -147,6 +186,7 @@ def _cache_path(pdf_path):
     with open(pdf_path, "rb") as fh:
         h.update(fh.read())
     h.update(str(OCR_DPI).encode())
+    h.update(b"alt-v2")                      # cache format with the second reading
     d = os.path.join(os.path.expanduser("~"), ".customs_to_excel_cache")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, h.hexdigest() + ".json")
@@ -184,11 +224,12 @@ def read_pages(pdf_path, log=print):
     def work(i):
         key = str(i)
         if key in cache:
-            return i, cache[key], "cached"
+            return i, cache[key], "cached", cache.get(key + "a", "")
         head = _ocr_header(pdf_path, i)
         if re.search(r"ATTACHMENT\s*N[O0]", head, re.I):
-            return i, "", "skipped"          # continuation page of a forwarder receipt: nothing we need
-        return i, _ocr_page(pdf_path, i), "ocr"
+            return i, "", "skipped", ""      # continuation page of a forwarder receipt: nothing we need
+        text, alt = _ocr_page(pdf_path, i)
+        return i, text, "ocr", alt
 
     workers = max(1, min(os.cpu_count() or 1, 6, len(todo)))
     log(f"  {len(todo)} scanned page(s), reading with {workers} worker(s)...")
@@ -196,16 +237,18 @@ def read_pages(pdf_path, log=print):
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for fut in [ex.submit(work, i) for i in todo]:
             try:
-                i, text, how = fut.result()
+                i, text, how, alt = fut.result()
             except Exception as e:
                 first_error = first_error or e
                 continue
             pg = pages[i - 1]
             pg["text"] = text
+            pg["alt"] = alt
             pg["ocr"] = how == "ocr" or how == "cached"
             if how == "skipped":
                 pg["ocr"] = False
             cache[str(i)] = text
+            cache[str(i) + "a"] = alt
             log(f"  page {i}/{n}: scanned, {how}")
     if first_error:
         raise first_error
@@ -268,7 +311,7 @@ def _subtotal_rows(t):
     rows = []
     for ln in t.splitlines():
         s_ = ln.strip()
-        m = re.match(r"^[^\w\n]*TOT[^\n:]{0,4}:(.*)$", s_, re.I)
+        m = re.match(r"^[^\w\n]*(?:[A-Za-z]\s+)?T[O0]\w{0,3}\s?:(.*)$", s_, re.I)   # "TOTAL:", "y TOTAL:", "Tora:"
         if not m or re.search(r"CARTON|PACKED|KGS|N\s*\.?\s*W|G\s*\.?\s*W", s_, re.I):
             continue
         rest = m.group(1)
@@ -393,7 +436,8 @@ def _resolve(invoices, attr, key, label, targets, tol, warnings, as_int=False, a
             v = round(targets[0] - sum(i[key] for i in invoices if i is not doubtful[0]), 2)
             if v > 0 and (not plausible or plausible(doubtful[0], v)):
                 doubtful[0][key] = int(round(v)) if as_int else v
-                warnings.append(f"Invoice {doubtful[0]['no']}: {label} worked out from the declaration total ({v:g}) because "
+                shown = f"{v:,.0f}" if as_int else f"{v:,.2f}"
+                warnings.append(f"Invoice {doubtful[0]['no']}: {label} worked out from the declaration total ({shown}) because "
                                 f"the scan could not be read reliably. Check against the PDF.")
                 return
     if attr == "amt":
@@ -412,14 +456,17 @@ def parse_bundle(pages, filename=""):
         warnings.append("Scanned pages were read by OCR (pages %s). Check numbers against the PDF." %
                         ", ".join(map(str, ocr_pages)))
 
-    decl_pages = [p for p in pages if re.search(r"33\s*Commodity|ADMINSTRATIVE|ADMINISTRATIVE DOCUMENT", p["text"], re.I)
+    # every page can have a second reading ("alt"); both are searched, the answers are compared by voting
+    alts = [{"n": p["n"], "text": p["alt"], "ocr": p["ocr"], "alt": True} for p in pages if p.get("alt")]
+    scan = pages + alts
+    decl_pages = [p for p in scan if re.search(r"33\s*Commodity|ADMINSTRATIVE|ADMINISTRATIVE DOCUMENT", p["text"], re.I)
                   and re.search(r"\bE\s?\d{4,7}\s+\d{2}/\d{2}/\d{4}", p["text"])]
     def _is_invoice(t):
         if not re.search(r"INV\.?\s*NO", t) or re.search(r"PACK\w{0,2}NG\s+LIST", t):
             return False
         return bool(re.search(r"COMM\w{0,2}RCIAL\s+INV", t) or ("GRAND" in t and re.search(r"PRICE\s*/\s*USD|AMOUNT", t)))
-    invoice_pages = [p for p in pages if _is_invoice(p["text"])]
-    pl_pages = [p for p in pages if re.search(r"PACK\w{0,2}NG\s+LIST", p["text"]) and re.search(r"INV\.?\s*NO", p["text"])
+    invoice_pages = [p for p in scan if _is_invoice(p["text"])]
+    pl_pages = [p for p in scan if re.search(r"PACK\w{0,2}NG\s+LIST", p["text"]) and re.search(r"INV\.?\s*NO", p["text"])
                 and p not in invoice_pages]
     other_text = "\n".join(p["text"] for p in pages if p not in decl_pages and p not in invoice_pages and p not in pl_pages)
     all_text = "\n".join(p["text"] for p in pages)
@@ -439,8 +486,13 @@ def parse_bundle(pages, filename=""):
     d["procedure"] = int(m.group(1)) if m else None
     if d["procedure"] is None:
         warnings.append("Procedure code not found.")
-    m = re.search(r"USD[^\d\n]{0,4}([\d,]+\.\d{2})", dtext)
-    d["invoice_total"] = _num(m.group(1)) if m else None
+    usd_reads = []                                  # declared total, from every reading of the first declaration page
+    first_decl = [p for p in decl_pages if not p.get("alt")][:1]
+    for p in first_decl + [a for a in alts if first_decl and a["n"] == first_decl[0]["n"]]:
+        for mm in re.finditer(r"USD[^\d\n]{0,5}([\d,]+\.\d{2})", p["text"], re.I):
+            usd_reads.append(_num(mm.group(1)))
+            break
+    d["invoice_total"] = usd_reads[0] if usd_reads else None
 
     # --- transport, destination, customer (from invoices) --------------------
     transport = destination = customer = None
@@ -482,6 +534,18 @@ def parse_bundle(pages, filename=""):
         m = re.search(r"SAILING DATE.*?(\d{1,2})\s*([A-Za-z]{3})[A-Za-z]*[.,;:\s]+(\d{4})", all_text, re.S | re.I)
         if m and m.group(2).upper() in MONTHS:
             onboard = _iso(m.group(1), MONTHS[m.group(2).upper()], m.group(3))
+    if not onboard and transport != "air":
+        lines_ = all_text.splitlines()
+        for k, ln in enumerate(lines_):
+            if re.search(r"\bETD\b", ln) and re.search(r"\bATD\b", ln):
+                for nxt in lines_[k + 1:k + 3]:
+                    ds = re.findall(r"(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{2,4})", nxt)
+                    if ds:
+                        dd, mo, yy = ds[1] if len(ds) > 1 else ds[0]       # ATD (actual) if present, else ETD
+                        if mo.upper() in MONTHS:
+                            onboard = _iso(dd, MONTHS[mo.upper()], int(yy) + (2000 if len(yy) == 2 else 0))
+                        break
+                break
     if not onboard:
         warnings.append("Onboard date (sailing/flight date) not found. Fill it in by hand.")
 
@@ -514,13 +578,33 @@ def parse_bundle(pages, filename=""):
         kind = Counter(ks).most_common(1)[0][0]
     freight_prepaid = bool(re.search(r"FREIGHT\s+PREPAID", other_text, re.I))
 
-    # --- invoices --------------------------------------------------------------
-    # packing lists: every weight/quantity is read in several ways so they can be compared
+    # --- invoice numbers: OCR often drops or changes the letter ("266372", "G266372"); vote per digit group ---------
+    NO_RE = re.compile(r"INV\.?\s*NO\.?\s*[:.]?\s*([A-Z€©¢]{0,3})\s?(\d{5,}(?:-\d+)?)")
+    prefix_votes = {}
+    for p in scan:
+        for pre, dg in NO_RE.findall(p["text"]):
+            prefix_votes.setdefault(dg, Counter())[pre.translate(str.maketrans("€©¢", "CCC"))] += 1
+    for pre, dg in re.findall(r"IN\s*\+\s*PL\s*:\s*([A-Z]{0,3})\s?(\d{5,}(?:-\d+)?)", all_text):
+        prefix_votes.setdefault(dg, Counter())[pre] += 2
+    all_pre = Counter()
+    for c_ in prefix_votes.values():
+        all_pre.update({k: v for k, v in c_.items() if k})
+    default_pre = all_pre.most_common(1)[0][0] if all_pre else ""
+
+    def _inv_no(t):
+        m_ = NO_RE.search(t)
+        if not m_:
+            return None
+        dg = m_.group(2)
+        pre = next((k for k, _ in (prefix_votes.get(dg) or Counter()).most_common() if k), default_pre)
+        return pre + dg
+
+    # --- packing lists: every weight/quantity is read in several ways so they can be compared ------------------
     pl_info = {}
     for p in pl_pages:
         t = p["text"]
-        mi = re.search(r"INV\.?\s*NO\.?\s*[:.]?\s*([A-Z€]{1,3}\d+(?:-\d+)?)", t)
-        if not mi:
+        no = _inv_no(t)
+        if not no:
             continue
         mn = re.search(WT_N, t, re.I)
         mg = re.search(WT_G, t, re.I)
@@ -529,7 +613,7 @@ def parse_bundle(pages, filename=""):
         sok = [r_ for r_ in srows if len(r_[1]) == 2]
         n_sec = _n_sections(t)
         complete = bool(n_sec) and len(srows) == n_sec and len(sok) == n_sec
-        pl_info[mi.group(1).replace("€", "C")] = {
+        pl_info.setdefault(no, []).append({
             "qty": [_num(mgt.group(1)) if mgt else None,
                     sum(r_[0] for r_ in sok) if complete and all(r_[0] is not None for r_ in sok) else None],
             "nw": [_money(mgt.group(2)) if mgt else None,
@@ -538,18 +622,15 @@ def parse_bundle(pages, filename=""):
             "gw": [_money(mgt.group(3)) if mgt else None,
                    round(sum(r_[1][1] for r_ in sok), 2) if complete else None,
                    _num(mg.group(1)) if mg else None],
-        }
+        })
 
-    invoices, seen = [], set()
+    # --- invoices: each invoice page can be read twice; candidates of both readings are merged ---------------------
+    invoices, by_no = [], {}
     for p in invoice_pages:
         t = p["text"]
-        mi = re.search(r"INV\.?\s*NO\.?\s*[:.]?\s*([A-Z€]{1,3}\d+(?:-\d+)?)", t)
-        if not mi:
+        no = _inv_no(t)
+        if not no:
             continue
-        no = mi.group(1).replace("€", "C")
-        if no in seen:
-            continue
-        seen.add(no)
         mt = re.search(r"GRAND TOTAL:?[^\d\n]*(?<![\d,.])([\d,]+)(?![\d,.])[^\d\n]+([\d,]+\.\d{2})", t)
         grand_q = int(_num(mt.group(1))) if mt else None
         grand_a = _num(mt.group(2)) if mt else None
@@ -563,6 +644,9 @@ def parse_bundle(pages, filename=""):
         complete = bool(n_sec) and len(srows) == n_sec and len(sok) == n_sec
         sub_a = round(sum(r_[1][0] for r_ in sok), 2) if complete else None
         sub_q = sum(r_[0] for r_ in sok) if complete and all(r_[0] is not None for r_ in sok) else None
+        biggest = max([r_[0] for r_ in srows if r_[0]] or [0])
+        if grand_q is not None and biggest and grand_q < biggest:
+            grand_q = None       # "GRAND TOTAL: 1)" -> a stray 1: the grand total cannot be below a subtotal
         # order lines "qty price amount": only lines where qty x price = amount are counted
         line_q = line_a = 0
         for q_, pr_, a_ in re.findall(r"(?<![\d,.])(\d[\d,]*)\s+(\d+\.\d{2})\s+(\d[\d,]*\.\d{2})(?!\d)", t):
@@ -570,14 +654,8 @@ def parse_bundle(pages, filename=""):
             if q_ and abs(q_ * pr_ - a_) <= max(0.05, a_ * 0.002):
                 line_q += int(q_)
                 line_a += a_
-        pi = pl_info.get(no, {})
-        pq = pi.get("qty", [None, None])
         mn = re.search(WT_N, t, re.I)
         mg = re.search(WT_G, t, re.I)
-        qty_c = [("invoice total", grand_q), ("packing list total", pq[0]), ("packing list subtotals", pq[1]),
-                 ("invoice subtotals", sub_q)]
-        q_best = _vote([v for _, v in qty_c])[0]
-        line_ok = round(line_a, 2) if line_q and q_best is not None and line_q == q_best else None
         hts = []
         for h in re.findall(r"HTS\.?\s*CODE[^\w\n]{0,4}(\d{6,12})", t):
             h = h[:10]   # HTS is taken exactly as written on the invoice (8 or 10 digits)
@@ -601,29 +679,62 @@ def parse_bundle(pages, filename=""):
                     if nm and nm not in names:
                         names.append(nm)
         fabric = "WOVEN" if re.search(r"\bWOVEN\b", t) else ("KNITTED" if re.search(r"\bKNIT", t) else "")
-        pn = pi.get("nw", [None, None, None])
-        pg = pi.get("gw", [None, None, None])
         inv = {
-            "no": no,
-            "desc": " / ".join(names),
-            "hts": "/".join(hts),
-            "fabric": fabric,
-            "_u": {},
-            "_w": {"nw": [1.0, 0.7, 0.45, 0.45], "gw": [1.0, 0.7, 0.45, 0.45]},
+            "no": no, "desc": " / ".join(names), "hts": "/".join(hts), "fabric": fabric, "_u": {}, "_lines": [(line_q, line_a)],
+            "_w": {"nw": [0.45], "gw": [0.45]},
             "_c": {
-                "qty": qty_c,
-                "amt": [("invoice subtotals", sub_a), ("invoice total", grand_a), ("invoice lines", line_ok)],
-                "nw": [("packing list total", pn[0]), ("packing list subtotals", pn[1]),
-                       ("invoice", _num(mn.group(1)) if mn else None), ("packing list", pn[2])],
-                "gw": [("packing list total", pg[0]), ("packing list subtotals", pg[1]),
-                       ("invoice", _num(mg.group(1)) if mg else None), ("packing list", pg[2])],
+                "qty": [("invoice total", grand_q), ("invoice subtotals", sub_q)],
+                "amt": [("invoice subtotals", sub_a), ("invoice total", grand_a)],
+                "nw": [("invoice", _num(mn.group(1)) if mn else None)],
+                "gw": [("invoice", _num(mg.group(1)) if mg else None)],
             },
         }
-        invoices.append(inv)
+        ex = by_no.get(no)
+        if ex is None:
+            by_no[no] = inv
+            invoices.append(inv)
+            continue
+        for k in ("qty", "amt", "nw", "gw"):          # second reading of the same invoice: add its candidates
+            ex["_c"][k] += inv["_c"][k]
+        for k in ("nw", "gw"):
+            ex["_w"][k] += inv["_w"][k]
+        ex["_lines"] += inv["_lines"]
+        for k in ("desc", "hts", "fabric"):
+            if not ex[k] and inv[k]:
+                ex[k] = inv[k]
+
+    for inv in invoices:                               # packing-list candidates (one set per reading)
+        for pi in pl_info.get(inv["no"], []):
+            pq, pn, pg = pi["qty"], pi["nw"], pi["gw"]
+            inv["_c"]["qty"] += [("packing list total", pq[0]), ("packing list subtotals", pq[1])]
+            inv["_c"]["nw"] += [("packing list total", pn[0]), ("packing list subtotals", pn[1]), ("packing list", pn[2])]
+            inv["_c"]["gw"] += [("packing list total", pg[0]), ("packing list subtotals", pg[1]), ("packing list", pg[2])]
+            inv["_w"]["nw"] += [1.0, 0.7, 0.45]
+            inv["_w"]["gw"] += [1.0, 0.7, 0.45]
+        q_best = _vote([v for _, v in inv["_c"]["qty"]])[0]
+        line_ok = None
+        for lq, la in inv["_lines"]:
+            if lq and q_best is not None and lq == q_best:
+                line_ok = round(la, 2)
+                break
+        inv["_c"]["amt"].append(("invoice lines", line_ok))
 
     # what the declaration itself says (item quantities, item prices, net masses of every item)
     decl_text = "\n".join(p["text"] for p in pages if p not in invoice_pages and p not in pl_pages)
-    nar = [(_num(q_), _money(a_)) for q_, a_ in re.findall(r"\bNAR\s+(\d[\d,]*)\s+(\d[\d,]*[.,]\d{2})", decl_text)]
+    decl_hts = {c[:6] for c in re.findall(r"(?<!\d)(\d{8})\s*[|\[\]{}]?\s*00(?!\d)", decl_text)}
+    if decl_hts:
+        for inv in invoices:
+            fixed = []
+            for h in inv["hts"].split("/") if inv["hts"] else []:
+                if len(h) >= 6 and h[:6] not in decl_hts:
+                    near = [c for c in decl_hts if sum(x != y for x, y in zip(c, h[:6])) == 1]
+                    if len(near) == 1:
+                        warnings.append(f"Invoice {inv['no']}: HTS {h} was misread; the declaration has {near[0]} (used).")
+                        h = near[0] + h[6:]
+                fixed.append(h)
+            inv["hts"] = "/".join(fixed)
+    nar = [(_num(re.sub(r"[ ,]", "", q_)), _money(a_)) for q_, a_ in
+           re.findall(r"\bNAR[\s_|]*(\d{1,3}(?:[ ,]\d{3})+|\d+)\s+(\d[\d,]*[.,]\d{2})", decl_text)]
     nets = [_money(x) for x in re.findall(r"\b\d{4}\s*[|{\[]?\s*000\s*[|\[\]}_]{0,2}\s*(\d[\d,]*\.\d{2})", decl_text)]
     mitems = re.search(r"(?:Nbr\s+of\s+Items|Total\s+No\.?\s+of\s+Items)[^\d\n]{0,25}(\d{1,2})\b", decl_text, re.I)
     n_items = int(mitems.group(1)) if mitems else None
@@ -633,10 +744,15 @@ def parse_bundle(pages, filename=""):
     d_qty = sum(q_ for q_, _ in nar) if nar_ok else None
     d_amt = round(sum(a_ for _, a_ in nar), 2) if nar_ok else None
     d_nw = round(sum(nets), 2) if nets_ok else None
+    # the declared total was read in up to two ways ("133,670.44" / "33,670.44"): the item prices decide, else the majority
+    if d_amt and any(v is not None and abs(v - d_amt) <= 0.011 for v in usd_reads):
+        d["invoice_total"] = d_amt
+    elif usd_reads:
+        d["invoice_total"] = Counter(v for v in usd_reads if v is not None).most_common(1)[0][0] if any(usd_reads) else None
     amt_targets = [d.get("invoice_total"), d_amt]
     # Amounts first. Quantities / net weights are only checked against the declaration when the invoices add up
     # to the declared amount, i.e. when no invoice of the declaration is missing from this list.
-    _resolve(invoices, "amt", "total", "total amount", amt_targets, 0.011, warnings, allow_diff=False)
+    _resolve(invoices, "amt", "total", "total amount", amt_targets, 0.011, warnings, allow_diff=bool(d_amt))
     cur_amt = None if any(i["total"] is None for i in invoices) else sum(i["total"] for i in invoices)
     amt_verified = bool(invoices) and cur_amt is not None and any(
         t and abs(cur_amt - t) <= 0.011 for t in amt_targets)
