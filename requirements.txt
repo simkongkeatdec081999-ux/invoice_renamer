@@ -3,3 +3,8 @@ pandas
 pymupdf
 pytesseract
 pillow
+pdfplumber
+pdf2image
+opencv-python-headless
+numpy
+openpyxl
