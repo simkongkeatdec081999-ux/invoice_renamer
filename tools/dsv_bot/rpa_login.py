@@ -10,6 +10,8 @@ import argparse
 import json
 import re
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1010,6 +1012,42 @@ def finish(page, context, outdir, args, message):
     return 0 if done == len(jobs) else 1
 
 
+def no_display():
+    """True on a server (Linux without a screen, e.g. Streamlit Cloud) -> must run headless."""
+    return sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def launch_browser(p, headless, slow_mo):
+    """Start Chromium. If it is not installed yet, install it automatically (no terminal needed)
+    and, as a last resort, use a system Chromium/Chrome (e.g. the apt `chromium` package)."""
+    kw = {"headless": headless, "slow_mo": slow_mo}
+    if sys.platform.startswith("linux"):               # containers / cloud servers
+        kw["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+    try:
+        return p.chromium.launch(**kw)
+    except Exception as e:
+        first = short_err(e)
+    log(f"Browser not ready ({first}). Installing Chromium automatically - first run only…")
+    try:
+        r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"],
+                           capture_output=True, text=True, timeout=900)
+        if r.returncode == 0:
+            return p.chromium.launch(**kw)
+        log("  auto-install failed: " + (r.stderr or r.stdout or "").strip()[-200:])
+    except Exception as e:
+        log(f"  auto-install failed: {short_err(e)}")
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            log(f"Using system browser: {path}")
+            try:
+                return p.chromium.launch(executable_path=path, **kw)
+            except Exception as e:
+                log(f"  {name} failed: {short_err(e)}")
+    raise RuntimeError("No browser available. " + first)
+
+
 def run(args):
     global DL_DIR
     DL_DIR = Path(args.downloads)
@@ -1023,8 +1061,16 @@ def run(args):
     outdir.mkdir(parents=True, exist_ok=True)
     timeout = args.timeout * 1000
 
+    if no_display() and not args.headless:
+        log("Server without a screen detected - running headless.")
+        args.headless = True
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=args.headless, slow_mo=args.slow_mo)
+        try:
+            browser = launch_browser(p, args.headless, args.slow_mo)
+        except Exception as e:
+            emit("result", ok=False, message=f"Could not start the browser: {short_err(e)}")
+            return 1
         ctx_kwargs = {"viewport": {"width": 1440, "height": 900}}
         if args.state and Path(args.state).exists():
             ctx_kwargs["storage_state"] = args.state
