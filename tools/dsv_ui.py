@@ -229,7 +229,8 @@ def _run_bot(cfg, jobs, user, pwd, doc_type):
     status.update(label="Finished ✅" if ok else "Finished with problems ❌",
                   state="complete" if ok else "error", expanded=False)
     if not result:
-        st.info("First time? Run `playwright install chromium` in your terminal.")
+        st.info("The bot stopped before finishing - open **Log** below for the reason. "
+                "On a first run the bot installs Chromium by itself (about 1-2 minutes).")
     st.session_state[K + "last_run"] = {"ok": ok, "message": msg, "jobs": results,
                                         "shots": shots, "log": lines,
                                         "folder": str(dl_folder) if jobs else ""}
@@ -248,6 +249,10 @@ def render():
     if ENV_FILE.exists() and os.getenv("DSV_USER"):
         st.info("Credentials pre-filled from `tools/dsv_bot/.env` (testing mode).")
 
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY")
+                                                  or os.environ.get("WAYLAND_DISPLAY")):
+        st.caption("☁️ Running on a server without a screen - the browser runs headless "
+                   "automatically (MFA / manual steps are not possible here).")
     cfg = _settings()
     uploaded, jobs_df = _upload()
 
