@@ -9,3 +9,5 @@ opencv-python-headless
 numpy
 openpyxl
 pypdfium2
+playwright>=1.44
+python-dotenv>=1.0
