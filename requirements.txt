@@ -8,3 +8,4 @@ pdf2image
 opencv-python-headless
 numpy
 openpyxl
+pypdfium2
