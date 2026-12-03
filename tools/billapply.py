@@ -1,0 +1,542 @@
+"""Bill Apply DAMCO - core logic (no Streamlit here).
+
+Inputs
+  * ETD loading-plan workbook  (one sheet = one container: vessels, container/seal, PO lines with
+    ctns / pcs / kgs / cbm and the invoice number in the 'ship to code' column)
+  * Commercial-invoice workbooks (C266495-USA-SEA.xlsx ...; read from the
+    'TRX_EXIMInvoiceFormRpt.Design' sheet: date, consignee, category blocks, PO lines)
+  * Template Bill_Apply_DAMCO_ETD.xlsx (one waybill per sheet, named by invoice no)
+
+Output: one workbook, one sheet per invoice, cloned from the template sheet and filled in.
+The template's text-box labels / divider lines are drawings that openpyxl drops, so they are
+re-attached to every output sheet by post-processing the saved zip.
+"""
+from __future__ import annotations
+
+import io
+import re
+import zipfile
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+import openpyxl
+from openpyxl.utils import get_column_letter
+
+TEMPLATE_PATH = Path(__file__).parent / "templates" / "Bill_Apply_DAMCO_ETD.xlsx"
+DESIGN_SHEET = "TRX_EXIMInvoiceFormRpt.Design"
+INV_RE = re.compile(r"^C\d{5,7}$")
+PO_RE = re.compile(r"^\d{8,12}$")
+
+
+# --------------------------------------------------------------------------- helpers
+def _s(v) -> str:
+    """Cell value -> clean single-line-ish string."""
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
+def _num(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt_cbm(x: float) -> str:
+    return f"{round(x, 3):.3f}".rstrip("0").rstrip(".") if x else "0"
+
+
+def _country_short(txt: str) -> str:
+    t = txt.strip().upper()
+    return {"UNITED STATES OF AMERICA": "USA", "UNITED STATES": "USA", "UNITED ARAB EMIRATES": "UAE"}.get(t, t)
+
+
+# --------------------------------------------------------------------------- data classes
+@dataclass
+class EtdLine:
+    po: str
+    sku: str
+    ctns: float
+    pcs: float
+    kgs: float
+    cbm: float
+    so: str = ""
+    invoice: str = ""          # invoice no written in the ETD row (may be blank)
+    sheet: str = ""
+
+
+@dataclass
+class EtdContainer:
+    sheet: str
+    container: str = ""
+    size: str = ""
+    carrier_seal: str = ""
+    damco_seal: str = ""
+    feeder: str = ""
+    feeder_voy: str = ""
+    feeder_pol: str = ""
+    feeder_etd: date | None = None
+    feeder_pod: str = ""
+    mother: str = ""
+    mother_voy: str = ""
+    mother_pol: str = ""
+    mother_etd: date | None = None
+    mother_pod: str = ""
+    lines: list[EtdLine] = field(default_factory=list)
+
+
+@dataclass
+class InvLine:
+    po: str
+    cust_po: str
+    art: str
+    size: str
+    pcs: float
+    price: float
+
+
+@dataclass
+class InvBlock:
+    desc: str                 # "MEN'S PULLOVER  (HTS.CODE : 6110303053)"  (CAT.nnn removed)
+    material: str
+    style: str
+    lines: list[InvLine] = field(default_factory=list)
+
+
+@dataclass
+class Invoice:
+    no: str
+    date_txt: str             # "DATE : OCTOBER 31 , 2026"
+    inv_txt: str              # "INV.NO.  C266495"
+    consignee_name: str
+    consignee_addr: list[str]
+    dest_country: str
+    cartons: float
+    gw: float
+    customer_no: str
+    blocks: list[InvBlock]
+    source: str = ""
+
+
+# --------------------------------------------------------------------------- readers
+def read_etd(src) -> list[EtdContainer]:
+    """Read every sheet of an ETD loading-plan workbook (path / file-like)."""
+    wb = openpyxl.load_workbook(src, data_only=True)
+    out: list[EtdContainer] = []
+    for ws in wb.worksheets:
+        hdr_row = None
+        for r in range(1, ws.max_row + 1):
+            if _s(ws.cell(r, 1).value).upper() == "CONTAINER":
+                hdr_row = r
+                break
+        if hdr_row is None:
+            continue
+        c = EtdContainer(sheet=ws.title)
+        v = hdr_row + 1
+        c.container = _s(ws.cell(v, 1).value).replace(" ", "")
+        c.size = _s(ws.cell(v, 2).value)
+        c.carrier_seal = _s(ws.cell(v, 3).value)
+        c.damco_seal = _s(ws.cell(v, 4).value)
+
+        def d(x):
+            if isinstance(x, datetime):
+                return x.date()
+            return x if isinstance(x, date) else None
+
+        for r in range(hdr_row + 1, ws.max_row + 1):
+            lab = _s(ws.cell(r, 1).value).lower()
+            if lab.startswith("feeder"):
+                c.feeder, c.feeder_voy = _s(ws.cell(r, 2).value), _s(ws.cell(r, 3).value)
+                c.feeder_pol, c.feeder_etd = _s(ws.cell(r, 4).value), d(ws.cell(r, 5).value)
+                c.feeder_pod = _s(ws.cell(r, 6).value)
+            elif lab.startswith("mother"):
+                c.mother, c.mother_voy = _s(ws.cell(r, 2).value), _s(ws.cell(r, 3).value)
+                c.mother_pol, c.mother_etd = _s(ws.cell(r, 4).value), d(ws.cell(r, 5).value)
+                c.mother_pod = _s(ws.cell(r, 6).value)
+        # PO table
+        t = None
+        for r in range(hdr_row + 1, ws.max_row + 1):
+            if _s(ws.cell(r, 1).value).upper() == "CNEE":
+                t = r
+                break
+        if t is None:
+            continue
+        for r in range(t + 1, ws.max_row + 1):
+            po = _s(ws.cell(r, 5).value)
+            if not PO_RE.match(po):
+                continue
+            inv = ""
+            for cc in range(12, min(ws.max_column, 20) + 1):          # any cell that looks like C266495
+                if INV_RE.match(_s(ws.cell(r, cc).value).upper()):
+                    inv = _s(ws.cell(r, cc).value).upper()
+            c.lines.append(EtdLine(
+                po=po, sku=_s(ws.cell(r, 6).value), so=_s(ws.cell(r, 3).value),
+                ctns=_num(ws.cell(r, 10).value), pcs=_num(ws.cell(r, 11).value),
+                kgs=_num(ws.cell(r, 12).value), cbm=_num(ws.cell(r, 13).value),
+                invoice=inv, sheet=ws.title))
+        if c.lines:
+            out.append(c)
+    return out
+
+
+def read_invoice(src, name: str = "") -> Invoice:
+    wb = openpyxl.load_workbook(src, data_only=True)
+    ws = wb[DESIGN_SHEET] if DESIGN_SHEET in wb.sheetnames else wb.worksheets[0]
+    g = lambda a: _s(ws[a].value)  # noqa: E731
+
+    inv_txt, date_txt = g("C8"), g("C9")
+    m = re.search(r"(C\d{5,7})", inv_txt.upper())
+    inv_no = m.group(1) if m else Path(name).stem.split("-")[0].upper()
+
+    cons_name = g("E13")
+    addr_lines = [x.strip() for x in g("E14").replace("\r", "").split("\n") if x.strip()]
+
+    dest = ""
+    mm = re.search(r"TO\s*:\s*(.+)$", g("C19"), re.I)
+    if mm:
+        dest = _country_short(mm.group(1))
+
+    cartons = gw = 0.0
+    cust = ""
+    blocks: list[InvBlock] = []
+    cur: InvBlock | None = None
+    state = ""
+    for r in range(24, ws.max_row + 1):
+        c = _s(ws.cell(r, 3).value)
+        up = c.upper()
+        if up.startswith("TOTAL :") and "CARTON" in up:
+            mc = re.search(r"([\d,]+)\s*CARTON", up)
+            cartons = float(mc.group(1).replace(",", "")) if mc else 0
+        if up.startswith("CUSTOMER NO"):
+            cust = c
+        elif up.startswith("CAT."):
+            cur = InvBlock(desc=re.sub(r"^CAT\.\s*\d+\s*", "", c, flags=re.I).strip(), material="", style="")
+            blocks.append(cur)
+            state = "mat"
+        elif cur is not None and state == "mat" and c:
+            cur.material, state = c, "style"
+        elif cur is not None and state == "style" and up.startswith("STYLE"):
+            cur.style, state = c, "hdr"
+        elif cur is not None and up.startswith("PO.NO"):
+            state = "lines"
+        elif cur is not None and state == "lines" and PO_RE.match(c):
+            cur.lines.append(InvLine(
+                po=c, cust_po=_s(ws.cell(r, 4).value), art=_s(ws.cell(r, 11).value),
+                size=_s(ws.cell(r, 15).value), pcs=_num(ws.cell(r, 19).value),
+                price=_num(ws.cell(r, 21).value)))
+        # weights (text in column N)
+        n = _s(ws.cell(r, 14).value).upper()
+        mg = re.search(r"TOTAL G\.W\.:\s*([\d,\.]+)", n)
+        if mg:
+            gw = float(mg.group(1).replace(",", ""))
+    return Invoice(no=inv_no, date_txt=date_txt, inv_txt=inv_txt, consignee_name=cons_name,
+                   consignee_addr=addr_lines, dest_country=dest, cartons=cartons, gw=gw,
+                   customer_no=cust, blocks=[b for b in blocks if b.lines], source=name)
+
+
+# --------------------------------------------------------------------------- grouping
+@dataclass
+class Bill:
+    invoice: Invoice
+    container: EtdContainer
+    lines: list[EtdLine]
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def ctns(self): return sum(l.ctns for l in self.lines)
+    @property
+    def pcs(self): return sum(l.pcs for l in self.lines)
+    @property
+    def kgs(self): return sum(l.kgs for l in self.lines)
+    @property
+    def cbm(self): return sum(l.cbm for l in self.lines)
+
+
+def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) -> tuple[list[Bill], list[str]]:
+    """Group ETD lines per (container sheet, invoice). Invoice is found by the PO number
+    (falls back to the invoice no. written in the ETD row)."""
+    po_to_inv: dict[str, str] = {}
+    for inv in invoices.values():
+        for b in inv.blocks:
+            for l in b.lines:
+                po_to_inv.setdefault(l.po, inv.no)
+    notes: list[str] = []
+    bills: list[Bill] = []
+    for cont in containers:
+        groups: dict[str, list[EtdLine]] = {}
+        order: list[str] = []
+        for ln in cont.lines:
+            ino = po_to_inv.get(ln.po) or ln.invoice
+            if not ino:
+                notes.append(f"Sheet '{cont.sheet}': PO {ln.po} has no invoice (not in any invoice file, no invoice no. in ETD).")
+                continue
+            if ln.invoice and po_to_inv.get(ln.po) and ln.invoice != po_to_inv[ln.po]:
+                notes.append(f"Sheet '{cont.sheet}': PO {ln.po} is {ln.invoice} in the ETD but found in invoice {po_to_inv[ln.po]} – used {po_to_inv[ln.po]}.")
+            if ino not in groups:
+                groups[ino] = []
+                order.append(ino)
+            groups[ino].append(ln)
+        for ino in order:
+            inv = invoices.get(ino)
+            if inv is None:
+                notes.append(f"Sheet '{cont.sheet}': invoice {ino} listed in ETD but its invoice file was not uploaded – skipped.")
+                continue
+            b = Bill(invoice=inv, container=cont, lines=groups[ino])
+            if inv.cartons and abs(inv.cartons - b.ctns) > 0.5:
+                b.warnings.append(f"Cartons: ETD {b.ctns:g} vs invoice {inv.cartons:g}")
+            inv_pcs = sum(l.pcs for bl in inv.blocks for l in bl.lines if l.po in {x.po for x in b.lines})
+            if abs(inv_pcs - b.pcs) > 0.5:
+                b.warnings.append(f"PCS: ETD {b.pcs:g} vs invoice {inv_pcs:g}")
+            if inv.gw and abs(inv.gw - b.kgs) > 0.05:
+                b.warnings.append(f"G.W.: ETD {b.kgs:.2f} vs invoice {inv.gw:.2f}")
+            bills.append(b)
+    for ino in invoices:
+        if ino not in {b.invoice.no for b in bills}:
+            notes.append(f"Invoice {ino} was uploaded but is not in the ETD file – no sheet created.")
+    return bills, notes
+
+
+# --------------------------------------------------------------------------- workbook writer
+@dataclass
+class Options:
+    seal_mode: str = "auto"          # auto | carrier | damco | both
+    waybill_prefix: str = ""         # e.g. "KAM2026"
+    waybill_start: str = ""          # e.g. "102489" -> incremented per sheet; blank = leave empty
+    merge_same_po: bool = False      # one row per PO/art (sum pcs) instead of one row per invoice line
+    consignee_override: str = ""     # multi-line text, replaces consignee from invoice
+    notify: str = "SAME AS CONSIGNEE"
+
+
+def _seal(c: EtdContainer, mode: str) -> str:
+    car = c.carrier_seal if c.carrier_seal and c.carrier_seal.replace(" ", "") != c.container else ""
+    if mode == "carrier":
+        return c.carrier_seal
+    if mode == "damco":
+        return c.damco_seal
+    if mode == "both":
+        return " / ".join(x for x in (c.carrier_seal, c.damco_seal) if x)
+    return car or c.damco_seal          # auto
+
+
+def _consignee_lines(inv: Invoice, override: str) -> list[str]:
+    """-> [name, addr1, addr2, contact]  (template rows A10..A13)."""
+    if override.strip():
+        raw = [x.strip() for x in override.splitlines() if x.strip()]
+        name, rest = raw[0], raw[1:]
+    else:
+        name, rest = inv.consignee_name, inv.consignee_addr
+    contact = [x for x in rest if re.match(r"(TEL|ATTN|FAX)", x, re.I)]
+    addr = [x for x in rest if x not in contact]
+    # template order is "TEL:.. ATTN:.."
+    contact.sort(key=lambda x: 0 if x.upper().startswith("TEL") else 1)
+    while len(addr) > 2:
+        addr[1] = addr[1] + ", " + addr.pop(2)
+    addr += [""] * (2 - len(addr))
+    return [name, addr[0], addr[1], "  ".join(contact)]
+
+
+def _merge_lines(lines: list[InvLine]) -> list[InvLine]:
+    out: dict[tuple, InvLine] = {}
+    for l in lines:
+        k = (l.po, l.cust_po, l.art)
+        if k in out:
+            out[k].pcs += l.pcs
+        else:
+            out[k] = InvLine(l.po, l.cust_po, l.art, "", l.pcs, 0)
+    return list(out.values())
+
+
+def _copy_style(src, dst):
+    dst._style = src._style  # noqa: SLF001
+
+
+def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str):
+    inv, cont = bill.invoice, bill.container
+    # ---- clear old dynamic cells -------------------------------------------------------
+    for a in ("A13",):
+        ws[a].hyperlink = None
+    for coord in ["F3", "A10", "A11", "A12", "A13", "A15", "A21", "C21", "A23", "C23", "A25", "C25",
+                  "C28", "D28", "H28", "I28", "D29", "B52", "B53", "A54", "B54"]:
+        ws[coord].value = None
+    for r in range(30, 48):
+        for col in range(1, 10):
+            if col == 1 and r <= 34:
+                continue                      # A30..A34 are static shipping-mark labels
+            if col <= 2 and r >= 38:          # container / seal columns handled below
+                ws.cell(r, col).value = None
+                continue
+            ws.cell(r, col).value = None
+    # ---- header ----------------------------------------------------------------------
+    ws["F3"] = waybill_no or None
+    cl = _consignee_lines(inv, opt.consignee_override)
+    ws["A10"], ws["A11"], ws["A12"], ws["A13"] = cl[0], cl[1] or None, cl[2] or None, cl[3] or None
+    ws["A13"]._style = ws["A12"]._style  # noqa: SLF001  (template A13 carried a blue tel: hyperlink style)
+    ws["A15"] = opt.notify
+    pol = cont.feeder_pol.strip().title()
+    ws["A21"] = pol
+    ws["C21"] = pol
+    ws["A23"] = cont.feeder.strip()
+    ws["C23"] = cont.feeder_voy
+    ws["A25"] = cont.mother_pod.strip().upper() or cont.feeder_pod.strip().upper()
+    ws["C25"] = inv.dest_country or ""
+    # ---- totals ----------------------------------------------------------------------
+    n_ctn = int(round(bill.ctns))
+    ws["C28"] = f"{n_ctn} CARTONS = {int(round(bill.pcs))} PCS"
+    ws["D28"] = f"TOTAL : {n_ctn} CARTONS. "
+    ws["H28"] = f"{bill.kgs:.2f}"
+    ws["I28"] = _fmt_cbm(bill.cbm)
+    ws["D29"] = inv.customer_no
+    # ---- description blocks ----------------------------------------------------------
+    pos = {l.po for l in bill.lines}
+    r = 30
+    styles = {k: tpl_ws[k]._style for k in ("D30", "D33", "E33", "F33", "H33", "D34", "E34", "F34", "H34")}  # noqa: SLF001
+    first = True
+    for blk in inv.blocks:
+        lines = [l for l in blk.lines if l.po in pos]
+        if not lines:
+            continue
+        if opt.merge_same_po:
+            lines = _merge_lines(lines)
+        if not first:
+            r += 1
+        first = False
+        for txt in (blk.desc, blk.material, blk.style):
+            ws.cell(r, 4).value = txt
+            ws.cell(r, 4)._style = styles["D30"]  # noqa: SLF001
+            r += 1
+        for col, txt, key in ((4, "PO.NO.", "D33"), (5, "CUSTOMER PO NO.", "E33"), (6, "ART.NO.", "F33"), (8, "PCS", "H33")):
+            ws.cell(r, col).value = txt
+            ws.cell(r, col)._style = styles[key]  # noqa: SLF001
+        r += 1
+        last_po = None
+        for l in lines:
+            if l.po != last_po:
+                ws.cell(r, 4).value, ws.cell(r, 5).value, ws.cell(r, 6).value = l.po, l.cust_po, l.art
+            for col, key in ((4, "D34"), (5, "E34"), (6, "F34"), (8, "H34")):
+                ws.cell(r, col)._style = styles[key]  # noqa: SLF001
+            ws.cell(r, 8).value = int(l.pcs) if float(l.pcs).is_integer() else l.pcs
+            last_po = l.po
+            r += 1
+    # ---- invoice no / date, container / seal -----------------------------------------
+    r_inv = max(38, r + 1)
+    ws.cell(r_inv, 4).value = inv.inv_txt
+    ws.cell(r_inv + 1, 4).value = inv.date_txt
+    for rr in (r_inv, r_inv + 1):
+        ws.cell(rr, 4)._style = tpl_ws["D38"]._style  # noqa: SLF001
+    ws["A38"], ws["B38"] = tpl_ws["A38"].value, tpl_ws["B38"].value
+    ws["A39"], ws["B39"] = cont.container, _seal(cont, opt.seal_mode)
+    if r_inv + 1 > 47:
+        bill.warnings.append("Description block is very long - check the sheet layout")
+    # ---- vessel / dates --------------------------------------------------------------
+    ws["B52"] = cont.feeder_etd                      # landed on board = feeder departure
+    ws["B53"] = f"{cont.mother.strip()} {cont.mother_voy.strip()}".strip()
+    ws["A54"] = f"ETD {cont.mother_pol.strip().upper()} :"
+    ws["B54"] = cont.mother_etd
+
+
+def _sheet_title(name: str, used: set[str]) -> str:
+    t = re.sub(r"[\[\]:*?/\\]", "-", name)[:31]
+    base, i = t, 2
+    while t.lower() in used:
+        t = f"{base[:28]}-{i}"
+        i += 1
+    used.add(t.lower())
+    return t
+
+
+def _next_waybill(opt: Options, i: int) -> str:
+    if not opt.waybill_start.strip():
+        return ""
+    m = re.match(r"^(\D*)(\d+)$", opt.waybill_start.strip())
+    if not m:
+        return opt.waybill_prefix + opt.waybill_start.strip()
+    pre, num = m.groups()
+    return f"{opt.waybill_prefix}{pre}{int(num) + i:0{len(num)}d}"
+
+
+def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> bytes:
+    """Return xlsx bytes: one sheet per bill, template drawings re-attached."""
+    template_bytes = Path(template).read_bytes() if isinstance(template, (str, Path)) else template.read()
+    wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
+    tpl_ws = wb.worksheets[0]
+    used: set[str] = set()
+    new_ws = []
+    for i, b in enumerate(bills):
+        ws = wb.copy_worksheet(tpl_ws)
+        ws.title = _sheet_title(b.invoice.no, used)
+        _fill_sheet(ws, tpl_ws, b, opt, _next_waybill(opt, i))
+        new_ws.append(ws)
+    # drop template sheets, external link and the broken 't' names
+    for w in list(wb.worksheets):
+        if w not in new_ws:
+            wb.remove(w)
+    wb._external_links = []  # noqa: SLF001
+    for k in list(wb.defined_names.keys()):
+        del wb.defined_names[k]
+    for ws in wb.worksheets:
+        ws.sheet_view.tabSelected = False
+        for k in list(ws.defined_names.keys()):
+            del ws.defined_names[k]
+    wb.active = 0
+    wb.worksheets[0].sheet_view.tabSelected = True
+    buf = io.BytesIO()
+    wb.save(buf)
+    return _attach_drawings(buf.getvalue(), template_bytes, len(new_ws))
+
+
+def _attach_drawings(xlsx: bytes, template_xlsx: bytes, n_sheets: int) -> bytes:
+    """Re-attach the template's drawing (text-box labels + divider lines) to every sheet."""
+    with zipfile.ZipFile(io.BytesIO(template_xlsx)) as zt:
+        drawing = zt.read("xl/drawings/drawing1.xml")
+    zin = zipfile.ZipFile(io.BytesIO(xlsx))
+    files = {n: zin.read(n) for n in zin.namelist()}
+    zin.close()
+    wbxml = files["xl/workbook.xml"].decode("utf8")
+    rels = files["xl/_rels/workbook.xml.rels"].decode("utf8")
+    rid_to_target = dict(re.findall(r'<Relationship [^>]*?Id="([^"]+)"[^>]*?Target="([^"]+)"', rels))
+    rid_to_target.update({a: b for b, a in re.findall(r'<Relationship [^>]*?Target="([^"]+)"[^>]*?Id="([^"]+)"', rels)})
+    sheet_rids = re.findall(r'<sheet [^>]*?r:id="([^"]+)"', wbxml)
+    ct = files["[Content_Types].xml"].decode("utf8")
+    add_ct = ""
+    for i, rid in enumerate(sheet_rids, start=1):
+        target = rid_to_target[rid].lstrip("/")
+        sheet_path = target if target.startswith("xl/") else "xl/" + target
+        sx = files[sheet_path].decode("utf8")
+        rel_path = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
+        dname = f"xl/drawings/drawing{i}.xml"
+        files[dname] = drawing
+        add_ct += f'<Override PartName="/{dname}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+        if rel_path in files:
+            rx = files[rel_path].decode("utf8")
+            rid_d = "rIdDrw1"
+            rx = rx.replace("</Relationships>",
+                            f'<Relationship Id="{rid_d}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{i}.xml"/></Relationships>')
+        else:
+            rid_d = "rIdDrw1"
+            rx = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                  f'<Relationship Id="{rid_d}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{i}.xml"/></Relationships>')
+        files[rel_path] = rx.encode("utf8")
+        if 'xmlns:r=' not in sx.split(">", 2)[1] and "xmlns:r=" not in sx[:600]:
+            sx = sx.replace("<worksheet ", '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ', 1)
+        tag = f'<drawing r:id="{rid_d}"/>'
+        # <drawing> must come after pageSetup/headerFooter/rowBreaks/colBreaks and before legacyDrawing/tableParts/extLst
+        m = re.search(r"<(legacyDrawing|legacyDrawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b", sx)
+        sx = sx[:m.start()] + tag + sx[m.start():] if m else sx.replace("</worksheet>", tag + "</worksheet>")
+        files[sheet_path] = sx.encode("utf8")
+    files["[Content_Types].xml"] = ct.replace("</Types>", add_ct + "</Types>").encode("utf8")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+        zo.writestr("[Content_Types].xml", files.pop("[Content_Types].xml"))
+        for n, b in files.items():
+            zo.writestr(n, b)
+    return out.getvalue()
+
+
+def output_name(etd_name: str) -> str:
+    stem = Path(etd_name).stem.strip() or "ETD"
+    return f"Bill_Apply_DAMCO_{stem}.xlsx"
