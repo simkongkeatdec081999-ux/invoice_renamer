@@ -26,7 +26,8 @@ from openpyxl.utils import get_column_letter
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "Bill_Apply_DAMCO_ETD.xlsx"
 LOGO_PATH = Path(__file__).parent / "templates" / "maersk_logo.png"
 DESIGN_SHEET = "TRX_EXIMInvoiceFormRpt.Design"
-INV_RE = re.compile(r"^C\d{5,7}$")
+INV_RE = re.compile(r"^C\d{5,7}(-\d{1,2})?$")
+SUB_RE = re.compile(r"INV\.?\s*NO\.?\s*:?\s*(C\d{5,7}-\d{1,2})\b")
 PO_RE = re.compile(r"^\d{8,12}$")
 FOOTER_ROW = 48          # first row of the template footer; the description area ends above it
 
@@ -122,6 +123,7 @@ class Invoice:
     customer_no: str
     blocks: list[InvBlock]
     source: str = ""
+    sub_of: dict[str, str] = field(default_factory=dict)    # PO -> "C266433-1" (from the INV/PL tabs)
 
 
 # --------------------------------------------------------------------------- readers
@@ -200,6 +202,24 @@ def read_etd(src) -> list[EtdContainer]:
     return out
 
 
+def _sub_invoices(wb) -> dict[str, str]:
+    """PO -> sub-invoice no., for every tab headed "INV.NO. Cxxxxxx-N"."""
+    out: dict[str, str] = {}
+    for ws in wb.worksheets:
+        if ws.title == DESIGN_SHEET:
+            continue
+        sub = ""
+        for row in ws.iter_rows():
+            for cell in row:
+                txt = _s(cell.value)
+                m = SUB_RE.search(txt.upper())
+                if m:
+                    sub = m.group(1)
+                elif sub and PO_RE.match(txt) and txt.startswith("0"):
+                    out.setdefault(txt, sub)
+    return out
+
+
 def read_invoice(src, name: str = "") -> Invoice:
     wb = openpyxl.load_workbook(src, data_only=True)
     ws = wb[DESIGN_SHEET] if DESIGN_SHEET in wb.sheetnames else wb.worksheets[0]
@@ -254,7 +274,7 @@ def read_invoice(src, name: str = "") -> Invoice:
             gw = float(mg.group(1).replace(",", ""))
     return Invoice(no=inv_no, date_txt=date_txt, inv_txt=inv_txt, consignee_name=cons_name,
                    consignee_addr=addr_lines, dest_country=dest, cartons=cartons, gw=gw,
-                   customer_no=cust, blocks=[b for b in blocks if b.lines], source=name)
+                   customer_no=cust, blocks=[b for b in blocks if b.lines], source=name, sub_of=_sub_invoices(wb))
 
 
 # --------------------------------------------------------------------------- grouping
@@ -264,6 +284,12 @@ class Bill:
     container: EtdContainer
     lines: list[EtdLine]
     warnings: list[str] = field(default_factory=list)
+    sub_no: str = ""             # "C266433-1" when the invoice file splits this part off
+
+    @property
+    def no(self) -> str:
+        """Invoice no. of this bill (sheet name)."""
+        return self.sub_no or self.invoice.no
 
     @property
     def so(self) -> str:
@@ -291,22 +317,29 @@ def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) ->
     notes: list[str] = []
     bills: list[Bill] = []
     for cont in containers:
-        groups: dict[tuple[str, str], list[EtdLine]] = {}    # (invoice, S/O) -> lines
+        groups: dict[tuple[str, str, str], list[EtdLine]] = {}    # (invoice, S/O, sub-invoice)
         for ln in cont.lines:
-            ino = ln.invoice or po_to_inv.get(ln.po)
+            etd_no, _, etd_sfx = ln.invoice.partition("-")
+            ino = etd_no or po_to_inv.get(ln.po)
             if not ino:
                 notes.append(f"Sheet '{cont.sheet}': PO {ln.po} has no invoice (not in any invoice file, no invoice no. in ETD).")
                 continue
-            if ln.invoice and po_to_inv.get(ln.po) and ln.invoice != po_to_inv[ln.po]:
+            if etd_no and po_to_inv.get(ln.po) and etd_no != po_to_inv[ln.po]:
                 notes.append(f"Sheet '{cont.sheet}': PO {ln.po} is {ln.invoice} in the ETD but also listed in invoice file {po_to_inv[ln.po]} – used the ETD ({ln.invoice}).")
-            groups.setdefault((ino, ln.so), []).append(ln)       # one way bill per S/O
-        for (ino, so), lines in groups.items():
+            sub = invoices[ino].sub_of.get(ln.po, "") if ino in invoices else ""
+            if etd_sfx:
+                sub = ln.invoice
+            groups.setdefault((ino, ln.so, sub), []).append(ln)
+        first = list(dict.fromkeys((k[0], k[1]) for k in groups))
+        for key in sorted(groups, key=lambda k: (first.index((k[0], k[1])), k[2])):   # base, -1, -2
+            ino, so, sub = key
+            lines = groups[key]
             inv = invoices.get(ino)
             if inv is None:
                 pos_txt = ", ".join(dict.fromkeys(l.po for l in lines))
                 notes.append(f"Sheet '{cont.sheet}': invoice {ino} listed in ETD but its invoice file was not uploaded – skipped PO {pos_txt}.")
                 continue
-            bills.append(Bill(invoice=inv, container=cont, lines=lines))
+            bills.append(Bill(invoice=inv, container=cont, lines=lines, sub_no=sub))
     # compare with the invoice totals over ALL its bills (an invoice can have several S/O)
     for inv in invoices.values():
         own = [b for b in bills if b.invoice.no == inv.no]
@@ -500,7 +533,7 @@ def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str) -> int:
             r += 1
     # ---- invoice no / date, container / seal -----------------------------------------
     r_inv = max(38, r + 1)
-    ws.cell(r_inv, 4).value = inv.inv_txt
+    ws.cell(r_inv, 4).value = inv.inv_txt.replace(inv.no, bill.no)
     ws.cell(r_inv + 1, 4).value = inv.date_txt
     for rr in (r_inv, r_inv + 1):
         ws.cell(rr, 4)._style = tpl_ws["D38"]._style  # noqa: SLF001
@@ -518,7 +551,7 @@ def _sheet_title(name: str, used: set[str]) -> str:
     t = re.sub(r"[\[\]:*?/\\]", "-", name)[:31]
     base, i = t, 2
     while t.lower() in used:
-        t = f"{base[:28]}-{i}"
+        t = f"{base[:26]} ({i})"
         i += 1
     used.add(t.lower())
     return t
@@ -541,6 +574,12 @@ def _next_waybill(opt: Options, i: int) -> str:
     return f"{opt.waybill_prefix}{pre}{int(num) + i:0{len(num)}d}"
 
 
+def waybill_index(bills: list[Bill]) -> list[int]:
+    """Series position per bill: C266433, -1, -2 of the same container + S/O share one number."""
+    seen: dict[tuple, int] = {}
+    return [seen.setdefault((b.container.sheet, b.invoice.no, b.so), len(seen)) for b in bills]
+
+
 def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> bytes:
     """Return xlsx bytes: one sheet per bill, template drawings re-attached."""
     template_bytes = Path(template).read_bytes() if isinstance(template, (str, Path)) else template.read()
@@ -549,9 +588,9 @@ def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> b
     used: set[str] = set()
     new_ws = []
     extras: list[int] = []
-    for i, b in enumerate(bills):
+    for i, b in zip(waybill_index(bills), bills):
         ws = wb.copy_worksheet(tpl_ws)
-        ws.title = _sheet_title(b.invoice.no, used)
+        ws.title = _sheet_title(b.no, used)
         extras.append(_fill_sheet(ws, tpl_ws, b, opt, _waybill(opt, i, b)))
         new_ws.append(ws)
     # drop template sheets, external link and the broken 't' names
