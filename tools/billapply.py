@@ -271,7 +271,7 @@ class Bill:
 
 
 def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) -> tuple[list[Bill], list[str]]:
-    """Group ETD lines per (container sheet, invoice). Invoice is found by the PO number
+    """Group ETD lines per (container sheet, invoice, S/O). Invoice is found by the PO number
     (falls back to the invoice no. written in the ETD row)."""
     po_to_inv: dict[str, str] = {}
     for inv in invoices.values():
@@ -281,8 +281,7 @@ def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) ->
     notes: list[str] = []
     bills: list[Bill] = []
     for cont in containers:
-        groups: dict[str, list[EtdLine]] = {}
-        order: list[str] = []
+        groups: dict[tuple[str, str], list[EtdLine]] = {}    # (invoice, S/O) -> lines
         for ln in cont.lines:
             ino = po_to_inv.get(ln.po) or ln.invoice
             if not ino:
@@ -290,24 +289,31 @@ def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) ->
                 continue
             if ln.invoice and po_to_inv.get(ln.po) and ln.invoice != po_to_inv[ln.po]:
                 notes.append(f"Sheet '{cont.sheet}': PO {ln.po} is {ln.invoice} in the ETD but found in invoice {po_to_inv[ln.po]} – used {po_to_inv[ln.po]}.")
-            if ino not in groups:
-                groups[ino] = []
-                order.append(ino)
-            groups[ino].append(ln)
-        for ino in order:
+            groups.setdefault((ino, ln.so), []).append(ln)       # one way bill per S/O
+        for (ino, so), lines in groups.items():
             inv = invoices.get(ino)
             if inv is None:
                 notes.append(f"Sheet '{cont.sheet}': invoice {ino} listed in ETD but its invoice file was not uploaded – skipped.")
                 continue
-            b = Bill(invoice=inv, container=cont, lines=groups[ino])
-            if inv.cartons and abs(inv.cartons - b.ctns) > 0.5:
-                b.warnings.append(f"Cartons: ETD {b.ctns:g} vs invoice {inv.cartons:g}")
-            inv_pcs = sum(l.pcs for bl in inv.blocks for l in bl.lines if l.po in {x.po for x in b.lines})
-            if abs(inv_pcs - b.pcs) > 0.5:
-                b.warnings.append(f"PCS: ETD {b.pcs:g} vs invoice {inv_pcs:g}")
-            if inv.gw and abs(inv.gw - b.kgs) > 0.05:
-                b.warnings.append(f"G.W.: ETD {b.kgs:.2f} vs invoice {inv.gw:.2f}")
-            bills.append(b)
+            bills.append(Bill(invoice=inv, container=cont, lines=lines))
+    # compare with the invoice totals over ALL its bills (an invoice can have several S/O)
+    for inv in invoices.values():
+        own = [b for b in bills if b.invoice.no == inv.no]
+        if not own:
+            continue
+        warn: list[str] = []
+        ctns, kgs = sum(b.ctns for b in own), sum(b.kgs for b in own)
+        pos = {l.po for b in own for l in b.lines}
+        pcs = sum(b.pcs for b in own)
+        inv_pcs = sum(l.pcs for bl in inv.blocks for l in bl.lines if l.po in pos)
+        if inv.cartons and abs(inv.cartons - ctns) > 0.5:
+            warn.append(f"Cartons: ETD {ctns:g} vs invoice {inv.cartons:g}")
+        if abs(inv_pcs - pcs) > 0.5:
+            warn.append(f"PCS: ETD {pcs:g} vs invoice {inv_pcs:g}")
+        if inv.gw and abs(inv.gw - kgs) > 0.05:
+            warn.append(f"G.W.: ETD {kgs:.2f} vs invoice {inv.gw:.2f}")
+        for b in own:
+            b.warnings.extend(warn)
     etd_pos = {l.po for c in containers for l in c.lines}
     for b_inv in invoices.values():
         inv_po = dict.fromkeys(l.po for bl in b_inv.blocks for l in bl.lines)
