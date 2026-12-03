@@ -12,7 +12,7 @@ import streamlit as st
 from extractor import VERSION, Part, extract_invoice_no, safe_name, split_pdf, unique_names
 from tools.common import wide
 
-_KEYS = ("inv_sig", "inv_rows", "inv_blobs", "inv_whole", "inv_editor")
+_KEYS = ("inv_sig", "inv_rows", "inv_blobs", "inv_whole", "inv_editor", "inv_cache")
 
 
 def _read(data: bytes, split: bool) -> list:
@@ -25,6 +25,26 @@ def _read(data: bytes, split: bool) -> list:
 
 def _pages(p: Part) -> str:
     return str(p.pages[0]) if len(p.pages) == 1 else f"{p.pages[0]}-{p.pages[-1]}"
+
+
+def _read_all(groups: list, split: bool, workers: int, progress) -> dict:
+    """groups = [(key, file_name, data)] -> {key: [Part, ...]}. progress(fraction, text) runs on the main thread."""
+    out, total = {}, len(groups)
+    if split and total < workers:
+        # only a few files: one after another, with the PAGES of each file read in parallel
+        for gi, (key, name, data) in enumerate(groups):
+            def tick(done, pages, gi=gi, nm=name):
+                progress((gi + done / max(pages, 1)) / total, f"{nm}: page {done}/{pages}  (file {gi + 1}/{total})")
+            out[key] = split_pdf(data, workers=workers, progress=tick)
+        return out
+    # many files: several FILES at once (one page at a time inside each, so the server is not overloaded)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(split_pdf, data, 1) if split else pool.submit(_read, data, False): key
+                   for key, _, data in groups}
+        for done, fut in enumerate(as_completed(futures), start=1):
+            out[futures[fut]] = fut.result()
+            progress(done / total, f"{done}/{total} files read  ({workers} at a time)")
+    return out
 
 
 def render():
@@ -48,37 +68,28 @@ def render():
     # ---- read invoice numbers (cached per upload set) ----
     sig = (VERSION, split) + tuple((f.name, f.size) for f in files)   # new version -> old cached results are discarded
     if st.session_state.get("inv_sig") != sig:
-        data_by_name = {f.name: f.getvalue() for f in files}
-        results = {}
-        by_hash = {}                                            # identical files (same content) are read only once
-        for name, data in data_by_name.items():
-            by_hash.setdefault(hashlib.sha1(data).hexdigest(), []).append(name)
-        workers = max(1, min(4, os.cpu_count() or 1))           # several PDFs / pages at once (Tesseract = separate processes)
-        bar = st.progress(0.0, text="Reading invoice numbers...")
-        groups = list(by_hash.values())
-        if split:
-            # files one after another; the PAGES of each file are read in parallel inside split_pdf
-            for gi, names in enumerate(groups):
-                def tick(done, total, gi=gi, nm=names[0]):
-                    bar.progress((gi + done / max(total, 1)) / len(groups),
-                                 text=f"{nm}: page {done}/{total}  (file {gi + 1}/{len(groups)}, {workers} at a time)")
-                parts = split_pdf(data_by_name[names[0]], workers=workers, progress=tick)
-                for name in names:
-                    results[name] = parts
-        else:
-            done = 0
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(_read, data_by_name[names[0]], False): names for names in groups}
-                for fut in as_completed(futures):
-                    for name in futures[fut]:
-                        results[name] = fut.result()
-                        done += 1
-                    bar.progress(done / len(files), text=f"{done}/{len(files)} read  ({workers} at a time)")
-        bar.empty()
+        # results are remembered per file CONTENT: adding or removing a file only reads what is new
+        cache = st.session_state.get("inv_cache", {})
+        keys, todo = [], {}
+        for f in files:
+            data = f.getvalue()
+            key = (VERSION, split, hashlib.sha1(data).hexdigest())     # identical files are read only once
+            keys.append(key)
+            if key not in cache:
+                todo[key] = (key, f.name, data)
+        if todo:
+            workers = max(1, min(3, os.cpu_count() or 1))       # Tesseract runs as separate processes
+            bar = st.progress(0.0, text="Reading invoice numbers...")
+            new = _read_all(list(todo.values()), split, workers, lambda v, t: bar.progress(v, text=t))
+            cache = {**cache, **new}
+            bar.empty()
+        results = [cache[k] for k in keys]                      # same order as the upload list
+        # keep only current files, and never keep a result that hit a read error (so it is tried again)
+        st.session_state["inv_cache"] = {k: cache[k] for k in keys
+                                         if not any(p.result.options.startswith("error:") for p in cache[k])}
 
         rows, blobs, whole = [], [], []
-        for f in files:                                         # keep the original upload order
-            parts = results[f.name]
+        for f, parts in zip(files, results):                    # keep the original upload order
             for p in parts:
                 r = p.result
                 pic = ("data:image/png;base64," + base64.b64encode(r.line_png).decode()) if r.line_png else None
@@ -86,6 +97,7 @@ def render():
                              "Status": r.status, "Other reads": r.options, "Invoice line (check)": pic})
                 blobs.append(p.pdf)
                 whole.append(len(parts) == 1)                   # file was not split -> unread keeps its original name
+        st.session_state.pop("inv_editor", None)                # old manual edits belong to the old rows
         st.session_state.update(inv_sig=sig, inv_rows=pd.DataFrame(rows), inv_blobs=blobs, inv_whole=whole)
 
     df = st.session_state["inv_rows"]
