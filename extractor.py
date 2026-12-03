@@ -10,7 +10,7 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-12-03.1"
+VERSION = "2026-12-03.3"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
@@ -217,13 +217,16 @@ _WL = "--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.
 _PLAIN = "--psm 7"
 
 
-def _read_box(img: Image.Image, box, binarize: bool = True, stop_votes: int = 0, quick: bool = False) -> list[str]:
+def _read_box(img: Image.Image, box, binarize: bool = True, stop_votes: int = 0, quick: bool = False,
+              loose: bool = False) -> list[str]:
     """Read one small box (the INVOICE NO line) several ways. Whitelist read first (the most reliable).
     Full: 3x, 3x black/white, 4x, each with/without whitelist. quick=True (fast path): 3x both ways + 4x
     whitelist only = at most 3 reads. With stop_votes=N the reading stops as soon as N reads agree on a
     valid invoice number. Variants are built lazily, so a stopped read never pays for the unused ones."""
     out = []
     base = img.crop(box).convert("L")
+    if loose:                                               # bare number: white margin so psm 7 sees a clean line
+        base = ImageOps.expand(base, border=max(int(base.height * 0.4), 6), fill=255)
     for scale, bw in ((3, False), (3, True), (4, False)):
         if bw and (quick or not binarize):
             continue
@@ -231,7 +234,8 @@ def _read_box(img: Image.Image, box, binarize: bool = True, stop_votes: int = 0,
         if bw:                                              # hard black/white version
             crop = crop.point(lambda p: 255 if p > 150 else 0)
         for cfg in ((_WL,) if (quick and scale == 4) else (_WL, _PLAIN)):
-            out.append(_parse(pytesseract.image_to_string(crop, config=cfg)))
+            txt = pytesseract.image_to_string(crop, config=cfg)
+            out.append(_parse(txt) or (_parse_loose(txt) if loose else ""))
             if stop_votes:
                 top = Counter(r for r in out if STRICT_RE.match(r)).most_common(2)
                 if top and top[0][1] >= stop_votes and (len(top) == 1 or top[1][1] < 2):
@@ -277,14 +281,14 @@ def _digits(v: str) -> str:
     return re.sub(r"\D", "", v.split("-")[0])
 
 
-def _confirm(view: PageView, box, locator: str = ""):
+def _confirm(view: PageView, box, locator: str = "", loose: bool = False):
     """Render ONLY the INVOICE NO line at full resolution and read it. Accepts only when several crop reads
     agree, nothing competes, the number read on its own (no label/colon) backs the same spelling and, when
     a locator read exists, its digits agree. Returns (value, box, other_values, line_image) or None."""
     W, H = view.size
     line = view.clip((box[0] / W, box[1] / H, box[2] / W, box[3] / H), FULL_DPI)
     whole = (0, 0, line.width, line.height)
-    reads = [r for r in _read_box(line, whole, binarize=False, stop_votes=3, quick=True) if r]
+    reads = [r for r in _read_box(line, whole, binarize=False, stop_votes=3, quick=True, loose=loose) if r]
     strict = Counter(r for r in reads if STRICT_RE.match(r))
     if not strict:
         return None
@@ -302,16 +306,41 @@ def _confirm(view: PageView, box, locator: str = ""):
     return best, box, [v for v, _ in ranked[1:4]], line
 
 
+LOOSE_REGION = (0.68, 0.38, 1.0, 0.80)   # certificate forms (AANZ, Form E ...) print the number in the right-hand
+LOOSE_DPI = 240                          # 'Invoice number(s)' column, with no 'INVOICE NO' label in front of it
+
+
+def _find_number_box(view: PageView):
+    """Locate a bare C######(-#) in the right-hand column. Returns (box_on_page, value) or None.
+    Renders only that column (~30% x 40% of the page) at 240 dpi."""
+    W, H = view.size
+    k = LOOSE_DPI / FULL_DPI
+    rx0, ry0 = int(W * LOOSE_REGION[0]), int(H * LOOSE_REGION[1])
+    region = view.clip(LOOSE_REGION, LOOSE_DPI)
+    d = pytesseract.image_to_data(region, config="--psm 6", output_type=pytesseract.Output.DICT)
+    for i, w in enumerate(d["text"]):
+        val = _parse_loose(w.strip())
+        if val and STRICT_RE.match(val):
+            x, y = d["left"][i] / k + rx0, d["top"][i] / k + ry0
+            wd, ht = d["width"][i] / k, max(d["height"][i] / k, 10)
+            # small left margin (table border stays out), right margin keeps a '-1' that was split off
+            return (int(max(x - 0.35 * ht, 0)), int(max(y - 0.25 * ht, 0)),
+                    int(min(x + wd + 1.0 * ht, W)), int(min(y + 1.1 * ht, H))), val
+    return None
+
+
 def _fast_read(view: PageView):
     """FAST PATH. Renders only small pieces of the page, never the whole page:
-    1. remembered position of the INVOICE NO line (from the previous file) -> read just that line;
-    2. otherwise render the middle of the page at 180 dpi, locate the label, then render only that line at 300.
+    1. remembered position of the number (from the previous page/file) -> read just that spot;
+    2. 'INVOICE NO: ...' label: render the middle of the page at 180 dpi, locate the label, read that line at 300;
+    3. certificate forms without that label: locate the number in the right-hand column, read it at 300.
     Returns (value, box_on_page, other_values, line_image) or None when it is not clear-cut."""
     W, H = view.size
     h = _HINT
     rect = h["rect"]
     if rect and h["page"] == view.no:
-        got = _confirm(view, (int(rect[0] * W), int(rect[1] * H), int(rect[2] * W), int(rect[3] * H)))
+        got = _confirm(view, (int(rect[0] * W), int(rect[1] * H), int(rect[2] * W), int(rect[3] * H)),
+                       loose=h.get("loose", False))
         if got:
             h["miss"] = 0
             return got
@@ -319,19 +348,29 @@ def _fast_read(view: PageView):
         if h["miss"] >= 3:                                  # layout changed: forget the remembered position
             h["rect"] = None
 
+    def remember(got, loose):
+        box = got[1]
+        h.update(page=view.no, rect=(box[0] / W, box[1] / H, box[2] / W, box[3] / H), miss=0, loose=loose)
+
     rx0, ry0 = int(W * REGION[0]), int(H * REGION[1])
     region = view.clip(REGION, LOC_DPI)
     text, d = _ocr_lines(region, 6)
     box = _label_box(region, d, scale=LOCATOR_SCALE, offset=(rx0, ry0), full=view.size)
-    if not box:
-        return None
-    locator = _parse(text) or _parse_loose(text)            # independent, lower-resolution read
-    if not locator:
-        return None
-    got = _confirm(view, box, locator)
-    if got:
-        h.update(page=view.no, rect=(box[0] / W, box[1] / H, box[2] / W, box[3] / H), miss=0)
-    return got
+    if box:
+        locator = _parse(text) or _parse_loose(text)        # independent, lower-resolution read
+        if locator:
+            got = _confirm(view, box, locator)
+            if got:
+                remember(got, False)
+                return got
+
+    found = _find_number_box(view)                          # no label (certificate form): number column
+    if found:
+        got = _confirm(view, found[0], found[1], loose=True)
+        if got:
+            remember(got, True)
+            return got
+    return None
 
 
 def _line_picture(img: Image.Image, d, box=None) -> bytes:
@@ -420,66 +459,72 @@ def _rescue(img: Image.Image) -> list[str]:
     return out
 
 
+def _extract_view(view: PageView):
+    """Read ONE page. Returns a Result, or None when nothing at all could be read."""
+    page_no = view.no
+    reads, method = [], "ocr"
+    found = _parse(view.embedded or "")
+    if found:
+        return Result(found, "ok" if STRICT_RE.match(found) else "review", "text", page_no)
+
+    fast = _fast_read(view)                             # most pages finish here; only small crops rendered
+    if fast:
+        val, _fbox, others, line = fast
+        return Result(val, "ok", "fast", page_no, " | ".join(others), _line_picture_from(line, view.size[0]))
+
+    img = view.full()                                   # careful path: now the whole page is needed
+    # Scans differ in quality: try the page as rendered, then enlarged / sharpened copies.
+    # Two reads only count as agreeing when they come from independent sources
+    # (a different image variant, or page-level vs. cropped-line reading).
+    w, h = img.size
+    variants = [
+        img,
+        ImageOps.autocontrast(img.convert("L").resize((int(w * 1.5), int(h * 1.5)), Image.LANCZOS)),
+        ImageOps.autocontrast(img.convert("L").resize((w * 2, h * 2), Image.LANCZOS)),
+        # last resort: hard black/white at 2x (different look-alike mistakes than the grey versions)
+        ImageOps.autocontrast(img.convert("L").resize((w * 2, h * 2), Image.LANCZOS)).point(lambda p: 255 if p > 140 else 0),
+    ]
+    first_data = None
+    memo: dict = {}                                     # psm 6 and psm 4 often give the same line box: read it once
+    for vi, v in enumerate(variants):
+        for psm in (6, 4):
+            text, d = _ocr_lines(v, psm)
+            if vi == 0 and psm == 6:
+                first_data = d
+            reads.append((_parse(text) or _parse_loose(text), (vi, "page")))
+            box = _label_box(v, d)
+            if box:
+                if (vi, box) not in memo:
+                    memo[(vi, box)] = (_read_box(v, box), _token_reads(v, box))
+                crop_reads, tok_reads = memo[(vi, box)]
+                reads += [(c, (vi, "crop")) for c in crop_reads]
+                reads += [(c, (vi, "token")) for c in tok_reads]
+        ranked, has_strict, _, _ = _score(reads)
+        if ranked and has_strict and len(set(ranked[0][1])) >= 2 and \
+                (len(ranked) == 1 or len(set(ranked[1][1])) < len(set(ranked[0][1]))):
+            break                                       # confirmed by 2 independent sources
+    ranked, has_strict, conflict, alts = _score(reads)
+    rescued = False
+    if not ranked:                                      # nothing at all: try loose-text reading before giving up
+        reads += [(v, (9, "rescue")) for v in _rescue(img) if v]
+        ranked, has_strict, conflict, alts = _score(reads)
+        rescued = bool(ranked)
+    if not ranked:
+        return None
+    best, srcs = ranked[0]
+    n = len(set(srcs))
+    unique = len(ranked) == 1 or len(set(ranked[1][1])) < n
+    others = alts + [v for v, _ in ranked[1:4] if v not in alts]
+    return Result(best, "ok" if (has_strict and n >= 2 and unique and not conflict and not rescued) else "review",
+                  "rescue" if rescued else method, page_no,
+                  " | ".join(others), _line_picture(img, first_data or {"text": []}))
+
+
 def extract_invoice_no(pdf_bytes: bytes, render=render_pages) -> Result:
     for item in render(pdf_bytes):
-        view = _as_view(item)
-        page_no = view.no
-        reads, method = [], "ocr"
-        found = _parse(view.embedded or "")
-        if found:
-            return Result(found, "ok" if STRICT_RE.match(found) else "review", "text", page_no)
-
-        fast = _fast_read(view)                             # most pages finish here; only small crops rendered
-        if fast:
-            val, _fbox, others, line = fast
-            return Result(val, "ok", "fast", page_no, " | ".join(others), _line_picture_from(line, view.size[0]))
-
-        img = view.full()                                   # careful path: now the whole page is needed
-        # Scans differ in quality: try the page as rendered, then enlarged / sharpened copies.
-        # Two reads only count as agreeing when they come from independent sources
-        # (a different image variant, or page-level vs. cropped-line reading).
-        w, h = img.size
-        variants = [
-            img,
-            ImageOps.autocontrast(img.convert("L").resize((int(w * 1.5), int(h * 1.5)), Image.LANCZOS)),
-            ImageOps.autocontrast(img.convert("L").resize((w * 2, h * 2), Image.LANCZOS)),
-            # last resort: hard black/white at 2x (different look-alike mistakes than the grey versions)
-            ImageOps.autocontrast(img.convert("L").resize((w * 2, h * 2), Image.LANCZOS)).point(lambda p: 255 if p > 140 else 0),
-        ]
-        first_data = None
-        memo: dict = {}                                     # psm 6 and psm 4 often give the same line box: read it once
-        for vi, v in enumerate(variants):
-            for psm in (6, 4):
-                text, d = _ocr_lines(v, psm)
-                if vi == 0 and psm == 6:
-                    first_data = d
-                reads.append((_parse(text) or _parse_loose(text), (vi, "page")))
-                box = _label_box(v, d)
-                if box:
-                    if (vi, box) not in memo:
-                        memo[(vi, box)] = (_read_box(v, box), _token_reads(v, box))
-                    crop_reads, tok_reads = memo[(vi, box)]
-                    reads += [(c, (vi, "crop")) for c in crop_reads]
-                    reads += [(c, (vi, "token")) for c in tok_reads]
-            ranked, has_strict, _, _ = _score(reads)
-            if ranked and has_strict and len(set(ranked[0][1])) >= 2 and \
-                    (len(ranked) == 1 or len(set(ranked[1][1])) < len(set(ranked[0][1]))):
-                break                                       # confirmed by 2 independent sources
-        ranked, has_strict, conflict, alts = _score(reads)
-        rescued = False
-        if not ranked:                                      # nothing at all: try loose-text reading before giving up
-            reads += [(v, (9, "rescue")) for v in _rescue(img) if v]
-            ranked, has_strict, conflict, alts = _score(reads)
-            rescued = bool(ranked)
-        if not ranked:
-            continue
-        best, srcs = ranked[0]
-        n = len(set(srcs))
-        unique = len(ranked) == 1 or len(set(ranked[1][1])) < n
-        others = alts + [v for v, _ in ranked[1:4] if v not in alts]
-        return Result(best, "ok" if (has_strict and n >= 2 and unique and not conflict and not rescued) else "review",
-                      "rescue" if rescued else method, page_no,
-                      " | ".join(others), _line_picture(img, first_data or {"text": []}))
+        res = _extract_view(_as_view(item))
+        if res is not None:
+            return res
     return Result()
 
 
@@ -508,20 +553,61 @@ class Part:
     pdf: bytes = b""     # the split PDF itself
 
 
-def split_pdf(pdf_bytes: bytes) -> list:
+def split_pdf(pdf_bytes: bytes, workers: int | None = None, progress=None) -> list:
     """Read every page on its own and cut the PDF into one file per invoice number.
     Consecutive pages with the SAME invoice no stay together; a page whose number
-    could not be read becomes its own part (status 'not found')."""
+    could not be read becomes its own part (status 'not found').
+
+    Speed:
+    - pages with embedded text are read instantly, without rendering or OCR;
+    - scanned pages are OCR'd in parallel (`workers` threads, each with its own PDF handle because
+      PyMuPDF documents must not be shared between threads);
+    - the first scanned page is read alone so its INVOICE NO position is remembered (_HINT) and the
+      other pages of the same scanner skip the page-wide label search.
+    progress(done, total) is called after every page (optional)."""
     import fitz  # PyMuPDF
+    from concurrent.futures import ThreadPoolExecutor
 
     src = fitz.open(stream=pdf_bytes, filetype="pdf")
-    per_page = []
-    for i in range(len(src)):
-        one = fitz.open()
-        one.insert_pdf(src, from_page=i, to_page=i)
-        res = extract_invoice_no(one.tobytes())
+    n = len(src)
+    per_page: list = [None] * n
+    todo = []
+    for i in range(n):
+        found = _parse(src[i].get_text() or "")
+        if found:
+            per_page[i] = Result(found, "ok" if STRICT_RE.match(found) else "review", "text", i + 1)
+        else:
+            todo.append(i)
+    src.close()
+    done = n - len(todo)
+    if progress:
+        progress(done, n)
+
+    def read(i: int) -> Result:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            res = _extract_view(PageView(1, "", fitz_page=doc[i])) or Result()
+        except Exception:
+            res = Result()
+        finally:
+            doc.close()
         res.page = i + 1
-        per_page.append(res)
+        return res
+
+    if todo:
+        per_page[todo[0]] = read(todo[0])                   # seeds _HINT for the remaining pages
+        done += 1
+        if progress:
+            progress(done, n)
+        rest = todo[1:]
+        if rest:
+            w = max(1, min(workers or os.cpu_count() or 1, 4, len(rest)))
+            with ThreadPoolExecutor(max_workers=w) as pool:
+                for i, res in zip(rest, pool.map(read, rest)):
+                    per_page[i] = res
+                    done += 1
+                    if progress:
+                        progress(done, n)
 
     groups = []                                             # [[page_numbers], Result]
     for res in per_page:
@@ -530,10 +616,11 @@ def split_pdf(pdf_bytes: bytes) -> list:
         else:
             groups.append([[res.page], res])
 
+    src = fitz.open(stream=pdf_bytes, filetype="pdf")
     parts = []
     for pages, res in groups:
         out = fitz.open()
         for p in pages:
             out.insert_pdf(src, from_page=p - 1, to_page=p - 1)
-        parts.append(Part(pages, res, out.tobytes()))
+        parts.append(Part(pages, res, out.tobytes(garbage=3, deflate=True)))
     return parts
