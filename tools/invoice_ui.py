@@ -53,16 +53,27 @@ def render():
         by_hash = {}                                            # identical files (same content) are read only once
         for name, data in data_by_name.items():
             by_hash.setdefault(hashlib.sha1(data).hexdigest(), []).append(name)
-        workers = max(1, min(4, os.cpu_count() or 1))           # several PDFs at once (Tesseract runs as separate processes)
+        workers = max(1, min(4, os.cpu_count() or 1))           # several PDFs / pages at once (Tesseract = separate processes)
         bar = st.progress(0.0, text="Reading invoice numbers...")
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_read, data_by_name[names[0]], split): names for names in by_hash.values()}
-            for fut in as_completed(futures):
-                for name in futures[fut]:
-                    results[name] = fut.result()
-                    done += 1
-                bar.progress(done / len(files), text=f"{done}/{len(files)} read  ({workers} at a time)")
+        groups = list(by_hash.values())
+        if split:
+            # files one after another; the PAGES of each file are read in parallel inside split_pdf
+            for gi, names in enumerate(groups):
+                def tick(done, total, gi=gi, nm=names[0]):
+                    bar.progress((gi + done / max(total, 1)) / len(groups),
+                                 text=f"{nm}: page {done}/{total}  (file {gi + 1}/{len(groups)}, {workers} at a time)")
+                parts = split_pdf(data_by_name[names[0]], workers=workers, progress=tick)
+                for name in names:
+                    results[name] = parts
+        else:
+            done = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_read, data_by_name[names[0]], False): names for names in groups}
+                for fut in as_completed(futures):
+                    for name in futures[fut]:
+                        results[name] = fut.result()
+                        done += 1
+                    bar.progress(done / len(files), text=f"{done}/{len(files)} read  ({workers} at a time)")
         bar.empty()
 
         rows, blobs, whole = [], [], []
