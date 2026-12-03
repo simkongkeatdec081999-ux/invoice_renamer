@@ -213,7 +213,9 @@ def read_invoice(src, name: str = "") -> Invoice:
             cartons = float(mc.group(1).replace(",", "")) if mc else 0
         if up.startswith("CUSTOMER NO"):
             cust = c
-        elif up.startswith("CAT."):
+        elif up.startswith("CAT.") or "HTS.CODE" in up:
+            # block header: "CAT.nnn MEN'S PULLOVER (HTS.CODE : ...)" (old layout) or just
+            # "MEN'S T-SHIRT (HTS.CODE : ...)" (newer layout without the CAT. prefix)
             cur = InvBlock(desc=re.sub(r"^CAT\.\s*\d+\s*", "", c, flags=re.I).strip(), material="", style="")
             blocks.append(cur)
             state = "mat"
