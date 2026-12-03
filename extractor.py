@@ -11,7 +11,7 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-12-03.6"
+VERSION = "2026-12-03.7"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
@@ -586,6 +586,39 @@ def _skew_angle(img: Image.Image) -> float:
     return max((i * 0.25 for i in range(-20, 21)), key=sharpness)
 
 
+# contrast levels (black point, white point) that push a printed watermark towards white and keep the text
+_WATERMARK_LEVELS = ((80, 140), (70, 130), (60, 130))
+
+
+def _has_watermark(img: Image.Image) -> bool:
+    """A printed emblem leaves a large mid-grey share in the middle of the goods box (plain forms: under 20%)."""
+    W, H = img.size
+    hist = img.crop((int(W * 0.20), int(H * 0.45), int(W * 0.55), int(H * 0.65))).convert("L").histogram()
+    return sum(hist[90:190]) > 0.30 * sum(hist)
+
+
+def _read_watermarked(page_no: int, img: Image.Image):
+    """For text printed over a watermark (e.g. the Ministry of Commerce emblem): read contrast-stretched copies,
+    each with the full fast-path test. 'ok' needs two copies to agree and none to differ, otherwise 'review'.
+    The check picture comes from the ORIGINAL page, so a faint '-1' lost by the cleanup is still visible."""
+    found = []                                              # (value, box)
+    for lo, hi in _WATERMARK_LEVELS:
+        clean = img.point(lambda p: 0 if p <= lo else 255 if p >= hi else (p - lo) * 255 // (hi - lo))
+        got = _fast_read(PageView(page_no, "", full=clean), use_hint=False)
+        if got:
+            found.append((got[0], got[1]))
+            if len(found) == 2 and found[0][0] == found[1][0]:
+                break
+    if not found:
+        return None
+    values = [v for v, _ in found]
+    best = Counter(values).most_common(1)[0][0]
+    box = next(b for v, b in found if v == best)
+    status = "ok" if len(values) >= 2 and set(values) == {best} else "review"
+    picture = _line_picture_from(img.crop(box).convert("L"), img.width)
+    return Result(best, status, "watermark", page_no, " | ".join(sorted(set(values) - {best})), picture)
+
+
 def _extract_view(view: PageView):
     """Read ONE page. Returns a Result, or None when nothing at all could be read."""
     page_no = view.no
@@ -614,6 +647,9 @@ def _extract_view(view: PageView):
         if fast:
             val, _fbox, others, line = fast
             return Result(val, "ok", "fast", page_no, " | ".join(others), _line_picture_from(line, img.width))
+    marked = _read_watermarked(page_no, img) if _has_watermark(img) else None
+    if marked:
+        return marked
     # Scans differ in quality: try the page as rendered, then enlarged / sharpened copies.
     # Two reads only count as agreeing when they come from independent sources
     # (a different image variant, or page-level vs. cropped-line reading).
@@ -656,6 +692,9 @@ def _extract_view(view: PageView):
     n = len(set(srcs))
     unique = len(ranked) == 1 or len(set(ranked[1][1])) < n
     others = alts + [v for v, _ in ranked[1:4] if v not in alts]
+    if not STRICT_RE.match(best):                           # junk such as 'PEG266585': never use it as a file name
+        return Result("", "not found", "ocr", page_no, " | ".join([best] + others),
+                      _line_picture(img, first_data or {"text": []}))
     return Result(best, "ok" if (has_strict and n >= 2 and unique and not conflict and not rescued) else "review",
                   "rescue" if rescued else method, page_no,
                   " | ".join(others), _line_picture(img, first_data or {"text": []}))
