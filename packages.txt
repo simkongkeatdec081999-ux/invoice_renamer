@@ -1,1 +1,4 @@
 chromium
+tesseract-ocr
+tesseract-ocr-eng
+poppler-utils
