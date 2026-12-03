@@ -11,14 +11,16 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-12-03.5"
+VERSION = "2026-12-03.6"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
 REGION = (0.08, 0.25, 0.72, 0.90)   # where the INVOICE NO label normally sits (fractions of the page)
-# Remembered position of the INVOICE NO line from the last file that read cleanly (scans from one source
-# look alike). Shared by all worker threads; a wrong guess is simply discarded after 3 misses.
-_HINT = {"page": 0, "rect": None, "miss": 0}
+# Remembered positions of the number from pages that read cleanly, newest first. One per form layout
+# (CO Reference Form, AANZ, Form E ...), so a mixed batch does not keep overwriting a single memory.
+# Shared by all worker threads: the tuple is only ever replaced as a whole, never edited in place.
+_HINTS: tuple = ()          # entries: (page_no, rect as fractions, loose)
+_MAX_HINTS = 3
 # PyMuPDF is not thread-safe: every call into it (open, render, text) takes this lock. Tesseract runs outside it.
 _FITZ_LOCK = threading.RLock()
 
@@ -164,9 +166,14 @@ def render_pages(pdf_bytes: bytes, dpi: int = FULL_DPI):
     """Yield one lazy PageView per page (nothing is rendered until it is asked for)."""
     import fitz  # PyMuPDF
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    for i, page in enumerate(doc, start=1):
-        yield PageView(i, page.get_text(), fitz_page=page)
+    with _FITZ_LOCK:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        count = len(doc)
+    for i in range(count):
+        with _FITZ_LOCK:
+            page = doc[i]
+            text = page.get_text()
+        yield PageView(i + 1, text, fitz_page=page)
 
 
 def _as_view(item) -> PageView:
@@ -383,28 +390,49 @@ def _find_number_box(view: PageView):
     return None
 
 
+def _looks_numbered(view: PageView, box, loose: bool) -> bool:
+    """One cheap read: is there a number at this remembered spot at all? Skips the full test on another layout."""
+    W, H = view.size
+    line = view.clip((box[0] / W, box[1] / H, box[2] / W, box[3] / H), FULL_DPI)
+    big = _clean_line(line)
+    big = big.resize((big.width * 3, big.height * 3), Image.LANCZOS)
+    txt = pytesseract.image_to_string(big, config=_PLAIN)
+    return bool(STRICT_RE.match(_parse(txt) or (_parse_loose(txt) if loose else "")))
+
+
+def _remember(entry) -> None:
+    """Put a position in front; drop older entries for (nearly) the same spot."""
+    global _HINTS
+
+    def same(a, b):
+        return a[0] == b[0] and a[2] == b[2] and all(abs(x - y) < 0.02 for x, y in zip(a[1], b[1]))
+
+    _HINTS = (entry, *[h for h in _HINTS if not same(h, entry)])[:_MAX_HINTS]
+
+
 def _fast_read(view: PageView, use_hint: bool = True):
     """FAST PATH. Renders only small pieces of the page, never the whole page:
-    1. remembered position of the number (from the previous page/file) -> read just that spot;
+    1. remembered positions of the number (from earlier pages/files) -> read just that spot;
     2. 'INVOICE NO: ...' label: render the middle of the page at 180 dpi, locate the label, read that line at 300;
     3. certificate forms without that label: locate the number in the right-hand column, read it at 300.
     Returns (value, box_on_page, other_values, line_image) or None when it is not clear-cut."""
     W, H = view.size
-    h = _HINT if use_hint else {"page": 0, "rect": None, "miss": 0}
-    rect = h["rect"]
-    if rect and h["page"] == view.no:
-        got = _confirm(view, (int(rect[0] * W), int(rect[1] * H), int(rect[2] * W), int(rect[3] * H)),
-                       loose=h.get("loose", False))
+    for entry in (_HINTS if use_hint else ()):
+        page, rect, loose = entry
+        if page != view.no:
+            continue
+        box = (int(rect[0] * W), int(rect[1] * H), int(rect[2] * W), int(rect[3] * H))
+        if not _looks_numbered(view, box, loose):
+            continue
+        got = _confirm(view, box, loose=loose)
         if got:
-            h["miss"] = 0
+            _remember(entry)
             return got
-        h["miss"] += 1
-        if h["miss"] >= 3:                                  # layout changed: forget the remembered position
-            h["rect"] = None
 
     def remember(got, loose):
-        box = got[1]
-        h.update(page=view.no, rect=(box[0] / W, box[1] / H, box[2] / W, box[3] / H), miss=0, loose=loose)
+        if use_hint:
+            box = got[1]
+            _remember((view.no, (box[0] / W, box[1] / H, box[2] / W, box[3] / H), loose))
 
     rx0, ry0 = int(W * REGION[0]), int(H * REGION[1])
     region = view.clip(REGION, LOC_DPI)
@@ -681,17 +709,19 @@ def split_pdf(pdf_bytes: bytes, workers: int | None = None, progress=None) -> li
     import fitz  # PyMuPDF
     from concurrent.futures import ThreadPoolExecutor
 
-    src = fitz.open(stream=pdf_bytes, filetype="pdf")
-    n = len(src)
+    with _FITZ_LOCK:
+        src = fitz.open(stream=pdf_bytes, filetype="pdf")
+        texts = [page.get_text() or "" for page in src]
+        src.close()
+    n = len(texts)
     per_page: list = [None] * n
     todo = []
     for i in range(n):
-        found = _parse(src[i].get_text() or "")
+        found = _parse(texts[i])
         if found:
             per_page[i] = Result(found, "ok" if STRICT_RE.match(found) else "review", "text", i + 1)
         else:
             todo.append(i)
-    src.close()
     done = n - len(todo)
     if progress:
         progress(done, n)
@@ -740,11 +770,12 @@ def split_pdf(pdf_bytes: bytes, workers: int | None = None, progress=None) -> li
         else:
             groups.append([[res.page], res])
 
-    src = fitz.open(stream=pdf_bytes, filetype="pdf")
-    parts = []
-    for pages, res in groups:
-        out = fitz.open()
-        for p in pages:
-            out.insert_pdf(src, from_page=p - 1, to_page=p - 1)
-        parts.append(Part(pages, res, out.tobytes(garbage=3, deflate=True)))
+    with _FITZ_LOCK:
+        src = fitz.open(stream=pdf_bytes, filetype="pdf")
+        parts = []
+        for pages, res in groups:
+            out = fitz.open()
+            for p in pages:
+                out.insert_pdf(src, from_page=p - 1, to_page=p - 1)
+            parts.append(Part(pages, res, out.tobytes(garbage=3, deflate=True)))
     return parts
