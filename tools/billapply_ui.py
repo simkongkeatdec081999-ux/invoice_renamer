@@ -37,7 +37,7 @@ def _classify(files: list[tuple[str, bytes]]):
         try:
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
             names = wb.sheetnames
-            if ba.DESIGN_SHEET in names:
+            if ba.design_sheet(names):
                 invs.append((name, data))
             else:
                 ws = wb.worksheets[0]
