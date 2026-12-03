@@ -24,6 +24,7 @@ import openpyxl
 from openpyxl.utils import get_column_letter
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "Bill_Apply_DAMCO_ETD.xlsx"
+LOGO_PATH = Path(__file__).parent / "templates" / "maersk_logo.png"
 DESIGN_SHEET = "TRX_EXIMInvoiceFormRpt.Design"
 INV_RE = re.compile(r"^C\d{5,7}$")
 PO_RE = re.compile(r"^\d{8,12}$")
@@ -447,7 +448,7 @@ def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str) -> int:
     ws["D29"] = inv.customer_no
     # ---- description blocks ----------------------------------------------------------
     pos = {l.po for l in bill.lines}
-    extra = max(0, _rows_needed(inv, pos, opt.merge_same_po) - (FOOTER_ROW - 1))
+    extra = max(0, _rows_needed(inv, pos, opt.merge_same_po) - (FOOTER_ROW - 2))
     _push_footer(ws, extra)
     for rr in range(30, FOOTER_ROW + extra):          # never hide item lines
         ws.row_dimensions[rr].hidden = False
@@ -566,6 +567,27 @@ def _shift_drawing(xml: bytes, extra: int) -> bytes:
     return re.sub(r"(<(?:xdr:)?row>)(\d+)(</(?:xdr:)?row>)", bump, xml.decode("utf8")).encode("utf8")
 
 
+def _add_logo(drawing: bytes) -> bytes:
+    """Add the header logo picture (top right, under the title) to the drawing XML."""
+    png = LOGO_PATH.read_bytes()
+    w, h = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    cx = 125 * 9525                      # 125 px wide, in EMU
+    cy = cx * h // w
+    anchor = (
+        '<xdr:oneCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<xdr:from><xdr:col>7</xdr:col><xdr:colOff>428625</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>28575</xdr:rowOff></xdr:from>'
+        f'<xdr:ext cx="{cx}" cy="{cy}"/>'
+        '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="900" name="Logo"/><xdr:cNvPicPr/></xdr:nvPicPr>'
+        '<xdr:blipFill><a:blip r:embed="rIdLogo"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>'
+        f'<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>'
+        '</xdr:pic><xdr:clientData/></xdr:oneCellAnchor>'
+    )
+    xml = drawing.decode("utf8")
+    return re.sub(r"</(?:xdr:)?wsDr>\s*$", lambda m: anchor + m.group(0), xml).encode("utf8")
+
+
 def _attach_drawings(xlsx: bytes, template_xlsx: bytes, extras: list[int]) -> bytes:
     """Re-attach the template's drawing (text-box labels + divider lines) to every sheet."""
     with zipfile.ZipFile(io.BytesIO(template_xlsx)) as zt:
@@ -587,6 +609,14 @@ def _attach_drawings(xlsx: bytes, template_xlsx: bytes, extras: list[int]) -> by
         rel_path = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
         dname = f"xl/drawings/drawing{i}.xml"
         files[dname] = _shift_drawing(drawing, extras[i - 1])
+        if LOGO_PATH.exists():
+            files[dname] = _add_logo(files[dname])
+            files["xl/media/logo_hdr.png"] = LOGO_PATH.read_bytes()
+            files[f"xl/drawings/_rels/drawing{i}.xml.rels"] = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                'Target="../media/logo_hdr.png"/></Relationships>').encode("utf8")
         add_ct += f'<Override PartName="/{dname}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
         if rel_path in files:
             rx = files[rel_path].decode("utf8")
@@ -606,6 +636,8 @@ def _attach_drawings(xlsx: bytes, template_xlsx: bytes, extras: list[int]) -> by
         m = re.search(r"<(legacyDrawing|legacyDrawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b", sx)
         sx = sx[:m.start()] + tag + sx[m.start():] if m else sx.replace("</worksheet>", tag + "</worksheet>")
         files[sheet_path] = sx.encode("utf8")
+    if LOGO_PATH.exists() and 'Extension="png"' not in ct:
+        add_ct += '<Default Extension="png" ContentType="image/png"/>'
     files["[Content_Types].xml"] = ct.replace("</Types>", add_ct + "</Types>").encode("utf8")
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
