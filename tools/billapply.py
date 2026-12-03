@@ -33,6 +33,13 @@ FOOTER_ROW = 48          # first row of the template footer; the description are
 
 
 # --------------------------------------------------------------------------- helpers
+def design_sheet(names: list[str]) -> str | None:
+    """Name of the invoice form tab. Excel copies get renamed, e.g. 'TRX_EXIMInvoiceFormRpt.Desi (2)'."""
+    if DESIGN_SHEET in names:
+        return DESIGN_SHEET
+    return next((n for n in names if n.startswith("TRX_EXIMInvoiceFormRpt")), None)
+
+
 def _s(v) -> str:
     """Cell value -> clean single-line-ish string."""
     if v is None:
@@ -206,7 +213,7 @@ def _sub_invoices(wb) -> dict[str, str]:
     """PO -> sub-invoice no., for every tab headed "INV.NO. Cxxxxxx-N"."""
     out: dict[str, str] = {}
     for ws in wb.worksheets:
-        if ws.title == DESIGN_SHEET:
+        if ws.title == design_sheet(wb.sheetnames):
             continue
         sub = ""
         for row in ws.iter_rows():
@@ -222,7 +229,7 @@ def _sub_invoices(wb) -> dict[str, str]:
 
 def read_invoice(src, name: str = "") -> Invoice:
     wb = openpyxl.load_workbook(src, data_only=True)
-    ws = wb[DESIGN_SHEET] if DESIGN_SHEET in wb.sheetnames else wb.worksheets[0]
+    ws = wb[design_sheet(wb.sheetnames) or wb.sheetnames[0]]
     g = lambda a: _s(ws[a].value)  # noqa: E731
 
     inv_txt, date_txt = g("C8"), g("C9")
