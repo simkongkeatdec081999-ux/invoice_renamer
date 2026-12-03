@@ -123,10 +123,10 @@ def render():
     opt = ba.Options(seal_mode=seal_mode, waybill_prefix=wb_prefix, waybill_start=wb_start,
                      merge_same_po=merge, consignee_override=cons, notify=notify or "")
     rows = []
-    for i, b in enumerate(bills):
+    for i, b in zip(ba.waybill_index(bills), bills):
         c = b.container
         rows.append({
-            "Sheet": b.invoice.no, "ETD sheet": c.sheet, "Container": c.container,
+            "Sheet": b.no, "ETD sheet": c.sheet, "Container": c.container,
             "Seal": ba._seal(c, seal_mode),  # noqa: SLF001
             "Way Bill": ba._waybill(opt, i, b),  # noqa: SLF001
             "Cartons": int(round(b.ctns)), "PCS": int(round(b.pcs)),
