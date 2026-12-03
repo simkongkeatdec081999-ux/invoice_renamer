@@ -74,7 +74,7 @@ def render():
             help="'Auto' falls back to the Damco seal when the Carrier seal is blank or just repeats the container no.")
         wb_prefix = c2.text_input("Way Bill prefix", value="", key=K + "wbp", placeholder="e.g. KAM2026")
         wb_start = c3.text_input("Way Bill start no.", value="", key=K + "wbs", placeholder="e.g. 102489",
-                                 help="Auto-increments per sheet. Leave blank to leave WAY BILL NO. empty.")
+                                 help="Auto-increments per sheet. Leave blank to use the S/O no. from the ETD (e.g. PNH3769374).")
         merge = st.checkbox("Merge lines with the same PO (sum PCS) instead of one row per invoice price line",
                             value=False, key=K + "merge")
         cons = st.text_area("Consignee override (optional, first line = name; blank = take it from each invoice)",
@@ -128,7 +128,7 @@ def render():
         rows.append({
             "Sheet": b.invoice.no, "ETD sheet": c.sheet, "Container": c.container,
             "Seal": ba._seal(c, seal_mode),  # noqa: SLF001
-            "Way Bill": ba._next_waybill(opt, i),  # noqa: SLF001
+            "Way Bill": ba._waybill(opt, i, b),  # noqa: SLF001
             "Cartons": int(round(b.ctns)), "PCS": int(round(b.pcs)),
             "G.W. (kg)": round(b.kgs, 2), "CBM": round(b.cbm, 3),
             "Feeder": f"{c.feeder.strip()} {c.feeder_voy}", "Mother": f"{c.mother.strip()} {c.mother_voy}",
