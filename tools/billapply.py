@@ -172,16 +172,26 @@ def read_etd(src) -> list[EtdContainer]:
             if _s(ws.cell(t, cc).value).upper().replace(" ", "").startswith("S/O"):
                 so_col = cc
                 break
+        merged: dict[tuple[int, int], object] = {}
+        for rng in ws.merged_cells.ranges:
+            top = ws.cell(rng.min_row, rng.min_col).value
+            for mr in range(rng.min_row, rng.max_row + 1):
+                for mc in range(rng.min_col, rng.max_col + 1):
+                    merged[(mr, mc)] = top
+
+        def val(row, col):
+            return _s(merged.get((row, col), ws.cell(row, col).value))
+
         for r in range(t + 1, ws.max_row + 1):
             po = _s(ws.cell(r, 5).value)
             if not PO_RE.match(po):
                 continue
             inv = ""
             for cc in range(12, min(ws.max_column, 20) + 1):          # any cell that looks like C266495
-                if INV_RE.match(_s(ws.cell(r, cc).value).upper()):
-                    inv = _s(ws.cell(r, cc).value).upper()
+                if INV_RE.match(val(r, cc).upper()):
+                    inv = val(r, cc).upper()
             c.lines.append(EtdLine(
-                po=po, sku=_s(ws.cell(r, 6).value), so=_s(ws.cell(r, so_col).value),
+                po=po, sku=_s(ws.cell(r, 6).value), so=val(r, so_col),
                 ctns=_num(ws.cell(r, 10).value), pcs=_num(ws.cell(r, 11).value),
                 kgs=_num(ws.cell(r, 12).value), cbm=_num(ws.cell(r, 13).value),
                 invoice=inv, sheet=ws.title))
@@ -271,8 +281,8 @@ class Bill:
 
 
 def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) -> tuple[list[Bill], list[str]]:
-    """Group ETD lines per (container sheet, invoice, S/O). Invoice is found by the PO number
-    (falls back to the invoice no. written in the ETD row)."""
+    """Group ETD lines per (container sheet, invoice, S/O). The invoice no. written in the ETD
+    row is used; if the row has none, it is found by the PO number."""
     po_to_inv: dict[str, str] = {}
     for inv in invoices.values():
         for b in inv.blocks:
@@ -283,17 +293,18 @@ def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) ->
     for cont in containers:
         groups: dict[tuple[str, str], list[EtdLine]] = {}    # (invoice, S/O) -> lines
         for ln in cont.lines:
-            ino = po_to_inv.get(ln.po) or ln.invoice
+            ino = ln.invoice or po_to_inv.get(ln.po)
             if not ino:
                 notes.append(f"Sheet '{cont.sheet}': PO {ln.po} has no invoice (not in any invoice file, no invoice no. in ETD).")
                 continue
             if ln.invoice and po_to_inv.get(ln.po) and ln.invoice != po_to_inv[ln.po]:
-                notes.append(f"Sheet '{cont.sheet}': PO {ln.po} is {ln.invoice} in the ETD but found in invoice {po_to_inv[ln.po]} – used {po_to_inv[ln.po]}.")
+                notes.append(f"Sheet '{cont.sheet}': PO {ln.po} is {ln.invoice} in the ETD but also listed in invoice file {po_to_inv[ln.po]} – used the ETD ({ln.invoice}).")
             groups.setdefault((ino, ln.so), []).append(ln)       # one way bill per S/O
         for (ino, so), lines in groups.items():
             inv = invoices.get(ino)
             if inv is None:
-                notes.append(f"Sheet '{cont.sheet}': invoice {ino} listed in ETD but its invoice file was not uploaded – skipped.")
+                pos_txt = ", ".join(dict.fromkeys(l.po for l in lines))
+                notes.append(f"Sheet '{cont.sheet}': invoice {ino} listed in ETD but its invoice file was not uploaded – skipped PO {pos_txt}.")
                 continue
             bills.append(Bill(invoice=inv, container=cont, lines=lines))
     # compare with the invoice totals over ALL its bills (an invoice can have several S/O)
