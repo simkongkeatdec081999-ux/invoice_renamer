@@ -165,6 +165,11 @@ def read_etd(src) -> list[EtdContainer]:
                 break
         if t is None:
             continue
+        so_col = 3                                                     # default; look for the "S/O NO." header
+        for cc in range(1, min(ws.max_column, 20) + 1):
+            if _s(ws.cell(t, cc).value).upper().replace(" ", "").startswith("S/O"):
+                so_col = cc
+                break
         for r in range(t + 1, ws.max_row + 1):
             po = _s(ws.cell(r, 5).value)
             if not PO_RE.match(po):
@@ -174,7 +179,7 @@ def read_etd(src) -> list[EtdContainer]:
                 if INV_RE.match(_s(ws.cell(r, cc).value).upper()):
                     inv = _s(ws.cell(r, cc).value).upper()
             c.lines.append(EtdLine(
-                po=po, sku=_s(ws.cell(r, 6).value), so=_s(ws.cell(r, 3).value),
+                po=po, sku=_s(ws.cell(r, 6).value), so=_s(ws.cell(r, so_col).value),
                 ctns=_num(ws.cell(r, 10).value), pcs=_num(ws.cell(r, 11).value),
                 kgs=_num(ws.cell(r, 12).value), cbm=_num(ws.cell(r, 13).value),
                 invoice=inv, sheet=ws.title))
@@ -247,6 +252,11 @@ class Bill:
     container: EtdContainer
     lines: list[EtdLine]
     warnings: list[str] = field(default_factory=list)
+
+    @property
+    def so(self) -> str:
+        """Distinct S/O numbers of this bill's ETD lines (normally one, e.g. PNH3769374)."""
+        return " / ".join(dict.fromkeys(l.so for l in self.lines if l.so))
 
     @property
     def ctns(self): return sum(l.ctns for l in self.lines)
@@ -450,6 +460,13 @@ def _sheet_title(name: str, used: set[str]) -> str:
     return t
 
 
+def _waybill(opt: Options, i: int, bill: Bill) -> str:
+    """Way Bill No.: numbered series if a start no. was given, else the S/O no. from the ETD."""
+    if opt.waybill_start.strip():
+        return _next_waybill(opt, i)
+    return opt.waybill_prefix + bill.so
+
+
 def _next_waybill(opt: Options, i: int) -> str:
     if not opt.waybill_start.strip():
         return ""
@@ -470,7 +487,7 @@ def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> b
     for i, b in enumerate(bills):
         ws = wb.copy_worksheet(tpl_ws)
         ws.title = _sheet_title(b.invoice.no, used)
-        _fill_sheet(ws, tpl_ws, b, opt, _next_waybill(opt, i))
+        _fill_sheet(ws, tpl_ws, b, opt, _waybill(opt, i, b))
         new_ws.append(ws)
     # drop template sheets, external link and the broken 't' names
     for w in list(wb.worksheets):
