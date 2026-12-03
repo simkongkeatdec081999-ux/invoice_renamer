@@ -27,6 +27,7 @@ TEMPLATE_PATH = Path(__file__).parent / "templates" / "Bill_Apply_DAMCO_ETD.xlsx
 DESIGN_SHEET = "TRX_EXIMInvoiceFormRpt.Design"
 INV_RE = re.compile(r"^C\d{5,7}$")
 PO_RE = re.compile(r"^\d{8,12}$")
+FOOTER_ROW = 48          # first row of the template footer; the description area ends above it
 
 
 # --------------------------------------------------------------------------- helpers
@@ -306,6 +307,14 @@ def build_bills(containers: list[EtdContainer], invoices: dict[str, Invoice]) ->
             if inv.gw and abs(inv.gw - b.kgs) > 0.05:
                 b.warnings.append(f"G.W.: ETD {b.kgs:.2f} vs invoice {inv.gw:.2f}")
             bills.append(b)
+    etd_pos = {l.po for c in containers for l in c.lines}
+    for b_inv in invoices.values():
+        inv_po = dict.fromkeys(l.po for bl in b_inv.blocks for l in bl.lines)
+        missing = [po for po in inv_po if po not in etd_pos]
+        if missing and len(missing) < len(inv_po):
+            txt = ", ".join(
+                f"{po} ({sum(l.pcs for bl in b_inv.blocks for l in bl.lines if l.po == po):g} PCS)" for po in missing)
+            notes.append(f"Invoice {b_inv.no}: PO not found in the ETD file, so NOT on any sheet: {txt}")
     for ino in invoices:
         if ino not in {b.invoice.no for b in bills}:
             notes.append(f"Invoice {ino} was uploaded but is not in the ETD file – no sheet created.")
@@ -366,7 +375,41 @@ def _copy_style(src, dst):
     dst._style = src._style  # noqa: SLF001
 
 
-def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str):
+def _rows_needed(inv: Invoice, pos: set[str], merge: bool) -> int:
+    """Last row used by the description blocks + invoice no. / date."""
+    r, first = 30, True
+    for blk in inv.blocks:
+        lines = [l for l in blk.lines if l.po in pos]
+        if not lines:
+            continue
+        n = len(_merge_lines(lines)) if merge else len(lines)
+        r += (0 if first else 1) + 4 + n          # gap + desc/material/style/header + lines
+        first = False
+    return max(38, r + 1) + 1
+
+
+def _push_footer(ws, extra: int):
+    """Insert `extra` blank rows above the footer, keeping merges and row heights."""
+    if extra <= 0:
+        return
+    merged = [m.bounds for m in ws.merged_cells.ranges if m.min_row >= FOOTER_ROW]
+    for c1, r1, c2, r2 in merged:
+        ws.unmerge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
+    last = ws.max_row
+    heights = {r: ws.row_dimensions[r].height for r in range(FOOTER_ROW, last + 1)}
+    hidden = {r for r in range(FOOTER_ROW, last + 1) if ws.row_dimensions[r].hidden}
+    ws.move_range(f"A{FOOTER_ROW}:{get_column_letter(ws.max_column)}{last}", rows=extra)
+    for r in range(FOOTER_ROW, FOOTER_ROW + extra):
+        ws.row_dimensions[r].height = 12.6
+    for r, h in heights.items():
+        ws.row_dimensions[r + extra].height = h
+        ws.row_dimensions[r + extra].hidden = r in hidden
+    for c1, r1, c2, r2 in merged:
+        ws.merge_cells(start_row=r1 + extra, start_column=c1, end_row=r2 + extra, end_column=c2)
+
+
+def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str) -> int:
+    """Fill one sheet; returns the number of rows the footer was pushed down."""
     inv, cont = bill.invoice, bill.container
     # ---- clear old dynamic cells -------------------------------------------------------
     for a in ("A13",):
@@ -404,6 +447,10 @@ def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str):
     ws["D29"] = inv.customer_no
     # ---- description blocks ----------------------------------------------------------
     pos = {l.po for l in bill.lines}
+    extra = max(0, _rows_needed(inv, pos, opt.merge_same_po) - (FOOTER_ROW - 1))
+    _push_footer(ws, extra)
+    for rr in range(30, FOOTER_ROW + extra):          # never hide item lines
+        ws.row_dimensions[rr].hidden = False
     r = 30
     styles = {k: tpl_ws[k]._style for k in ("D30", "D33", "E33", "F33", "H33", "D34", "E34", "F34", "H34")}  # noqa: SLF001
     first = True
@@ -441,13 +488,12 @@ def _fill_sheet(ws, tpl_ws, bill: Bill, opt: Options, waybill_no: str):
         ws.cell(rr, 4)._style = tpl_ws["D38"]._style  # noqa: SLF001
     ws["A38"], ws["B38"] = tpl_ws["A38"].value, tpl_ws["B38"].value
     ws["A39"], ws["B39"] = cont.container, _seal(cont, opt.seal_mode)
-    if r_inv + 1 > 47:
-        bill.warnings.append("Description block is very long - check the sheet layout")
     # ---- vessel / dates --------------------------------------------------------------
-    ws["B52"] = cont.feeder_etd                      # landed on board = feeder departure
-    ws["B53"] = f"{cont.mother.strip()} {cont.mother_voy.strip()}".strip()
-    ws["A54"] = f"ETD {cont.mother_pol.strip().upper()} :"
-    ws["B54"] = cont.mother_etd
+    ws[f"B{52 + extra}"] = cont.feeder_etd           # landed on board = feeder departure
+    ws[f"B{53 + extra}"] = f"{cont.mother.strip()} {cont.mother_voy.strip()}".strip()
+    ws[f"A{54 + extra}"] = f"ETD {cont.mother_pol.strip().upper()} :"
+    ws[f"B{54 + extra}"] = cont.mother_etd
+    return extra
 
 
 def _sheet_title(name: str, used: set[str]) -> str:
@@ -484,10 +530,11 @@ def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> b
     tpl_ws = wb.worksheets[0]
     used: set[str] = set()
     new_ws = []
+    extras: list[int] = []
     for i, b in enumerate(bills):
         ws = wb.copy_worksheet(tpl_ws)
         ws.title = _sheet_title(b.invoice.no, used)
-        _fill_sheet(ws, tpl_ws, b, opt, _waybill(opt, i, b))
+        extras.append(_fill_sheet(ws, tpl_ws, b, opt, _waybill(opt, i, b)))
         new_ws.append(ws)
     # drop template sheets, external link and the broken 't' names
     for w in list(wb.worksheets):
@@ -504,10 +551,22 @@ def build_workbook(bills: list[Bill], opt: Options, template=TEMPLATE_PATH) -> b
     wb.worksheets[0].sheet_view.tabSelected = True
     buf = io.BytesIO()
     wb.save(buf)
-    return _attach_drawings(buf.getvalue(), template_bytes, len(new_ws))
+    return _attach_drawings(buf.getvalue(), template_bytes, extras)
 
 
-def _attach_drawings(xlsx: bytes, template_xlsx: bytes, n_sheets: int) -> bytes:
+def _shift_drawing(xml: bytes, extra: int) -> bytes:
+    """Move anchor points at/below the footer down by `extra` rows (anchor rows are 0-based)."""
+    if not extra:
+        return xml
+
+    def bump(m):
+        r = int(m.group(2))
+        return f"{m.group(1)}{r + extra if r >= FOOTER_ROW - 1 else r}{m.group(3)}"
+
+    return re.sub(r"(<(?:xdr:)?row>)(\d+)(</(?:xdr:)?row>)", bump, xml.decode("utf8")).encode("utf8")
+
+
+def _attach_drawings(xlsx: bytes, template_xlsx: bytes, extras: list[int]) -> bytes:
     """Re-attach the template's drawing (text-box labels + divider lines) to every sheet."""
     with zipfile.ZipFile(io.BytesIO(template_xlsx)) as zt:
         drawing = zt.read("xl/drawings/drawing1.xml")
@@ -527,7 +586,7 @@ def _attach_drawings(xlsx: bytes, template_xlsx: bytes, n_sheets: int) -> bytes:
         sx = files[sheet_path].decode("utf8")
         rel_path = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels"
         dname = f"xl/drawings/drawing{i}.xml"
-        files[dname] = drawing
+        files[dname] = _shift_drawing(drawing, extras[i - 1])
         add_ct += f'<Override PartName="/{dname}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
         if rel_path in files:
             rx = files[rel_path].decode("utf8")
