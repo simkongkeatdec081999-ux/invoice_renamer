@@ -10,7 +10,7 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-11-15.12"
+VERSION = "2026-12-03.1"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
@@ -495,3 +495,45 @@ def unique_names(names: list[str]) -> list[str]:
         seen[n] = seen.get(n, 0) + 1
         out.append(f"{n}.pdf" if seen[n] == 1 else f"{n}_{seen[n]}.pdf")
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Combined PDFs: cut one PDF into one file per invoice number
+# ---------------------------------------------------------------------------------------------
+@dataclass
+class Part:
+    """One output document cut out of a combined PDF."""
+    pages: list          # 1-based page numbers in the source file
+    result: Result       # invoice no / status / picture for this document
+    pdf: bytes = b""     # the split PDF itself
+
+
+def split_pdf(pdf_bytes: bytes) -> list:
+    """Read every page on its own and cut the PDF into one file per invoice number.
+    Consecutive pages with the SAME invoice no stay together; a page whose number
+    could not be read becomes its own part (status 'not found')."""
+    import fitz  # PyMuPDF
+
+    src = fitz.open(stream=pdf_bytes, filetype="pdf")
+    per_page = []
+    for i in range(len(src)):
+        one = fitz.open()
+        one.insert_pdf(src, from_page=i, to_page=i)
+        res = extract_invoice_no(one.tobytes())
+        res.page = i + 1
+        per_page.append(res)
+
+    groups = []                                             # [[page_numbers], Result]
+    for res in per_page:
+        if groups and res.invoice_no and groups[-1][1].invoice_no == res.invoice_no:
+            groups[-1][0].append(res.page)
+        else:
+            groups.append([[res.page], res])
+
+    parts = []
+    for pages, res in groups:
+        out = fitz.open()
+        for p in pages:
+            out.insert_pdf(src, from_page=p - 1, to_page=p - 1)
+        parts.append(Part(pages, res, out.tobytes()))
+    return parts
