@@ -2,6 +2,7 @@
 import io
 import os
 import re
+import threading
 from dataclasses import dataclass
 
 import pytesseract
@@ -10,7 +11,7 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-12-03.3"
+VERSION = "2026-12-03.4"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
@@ -18,6 +19,8 @@ REGION = (0.08, 0.25, 0.72, 0.90)   # where the INVOICE NO label normally sits (
 # Remembered position of the INVOICE NO line from the last file that read cleanly (scans from one source
 # look alike). Shared by all worker threads; a wrong guess is simply discarded after 3 misses.
 _HINT = {"page": 0, "rect": None, "miss": 0}
+# PyMuPDF is not thread-safe: every call into it (open, render, text) takes this lock. Tesseract runs outside it.
+_FITZ_LOCK = threading.RLock()
 
 # Default Tesseract location on Windows (change here if installed elsewhere)
 _WIN_TESS = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
@@ -93,6 +96,13 @@ def _pix_to_image(page, dpi: int, clip=None) -> Image.Image:
     """Render (part of) a PyMuPDF page to a grey PIL image without a PNG round-trip."""
     import fitz  # PyMuPDF
 
+    with _FITZ_LOCK:
+        return _pix_to_image_locked(page, dpi, clip)
+
+
+def _pix_to_image_locked(page, dpi, clip):
+    import fitz
+
     try:                                                    # grey is ~3x less data to render and copy
         pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, clip=clip)
     except Exception:
@@ -117,7 +127,8 @@ class PageView:
         if full is not None:
             self.size = full.size
         else:
-            r = fitz_page.rect
+            with _FITZ_LOCK:
+                r = fitz_page.rect
             self.size = (int(r.width * FULL_DPI / 72), int(r.height * FULL_DPI / 72))
 
     def full(self) -> Image.Image:
@@ -130,9 +141,10 @@ class PageView:
         l, t, r, b = [min(max(v, 0.0), 1.0) for v in rect]
         if self._full is None and not getattr(self._page, "rotation", 0):
             import fitz
-            pr = self._page.rect
-            area = fitz.Rect(pr.x0 + l * pr.width, pr.y0 + t * pr.height,
-                             pr.x0 + max(r, l + 0.001) * pr.width, pr.y0 + max(b, t + 0.001) * pr.height)
+            with _FITZ_LOCK:
+                pr = self._page.rect
+                area = fitz.Rect(pr.x0 + l * pr.width, pr.y0 + t * pr.height,
+                                 pr.x0 + max(r, l + 0.001) * pr.width, pr.y0 + max(b, t + 0.001) * pr.height)
             return _pix_to_image(self._page, dpi, area)
         full = self.full()                                  # stub renderer / rotated page: crop the full image
         W, H = full.size
@@ -583,14 +595,23 @@ def split_pdf(pdf_bytes: bytes, workers: int | None = None, progress=None) -> li
     if progress:
         progress(done, n)
 
+    failed: set = set()
+
     def read(i: int) -> Result:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        doc = None
         try:
-            res = _extract_view(PageView(1, "", fitz_page=doc[i])) or Result()
-        except Exception:
-            res = Result()
+            with _FITZ_LOCK:
+                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                view = PageView(1, "", fitz_page=doc[i])
+            res = _extract_view(view) or Result()
+            failed.discard(i)
+        except Exception as ex:                             # never hide it: shown in 'Other reads', page is retried
+            res = Result(options=f"error: {type(ex).__name__}: {ex}"[:200])
+            failed.add(i)
         finally:
-            doc.close()
+            if doc is not None:
+                with _FITZ_LOCK:
+                    doc.close()
         res.page = i + 1
         return res
 
@@ -601,13 +622,15 @@ def split_pdf(pdf_bytes: bytes, workers: int | None = None, progress=None) -> li
             progress(done, n)
         rest = todo[1:]
         if rest:
-            w = max(1, min(workers or os.cpu_count() or 1, 4, len(rest)))
+            w = max(1, min(workers or os.cpu_count() or 1, 3, len(rest)))
             with ThreadPoolExecutor(max_workers=w) as pool:
                 for i, res in zip(rest, pool.map(read, rest)):
                     per_page[i] = res
                     done += 1
                     if progress:
                         progress(done, n)
+        for i in sorted(failed):                            # parallel read failed (memory / threads): redo one at a time
+            per_page[i] = read(i)
 
     groups = []                                             # [[page_numbers], Result]
     for res in per_page:
