@@ -11,7 +11,7 @@ from collections import Counter
 from PIL import Image, ImageOps
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # let several PDFs run in parallel
-VERSION = "2026-12-03.4"
+VERSION = "2026-12-03.5"
 LOCATOR_SCALE = 0.6   # shown in the app; bump when reading logic changes
 FULL_DPI = 300                       # the number itself is always read at this resolution
 LOC_DPI = int(FULL_DPI * LOCATOR_SCALE)   # the locator only needs a rough picture (180 dpi)
@@ -39,7 +39,7 @@ if getattr(sys, "frozen", False):
 LABEL_RE = re.compile(r"INV\w{0,4}\s*N(?:[O0Q]|C(?=[:.;,?!\s]))?[:.;,?!\s]{0,4}(?P<val>[^\n]{0,24})", re.I)
 _NO_WORD_RE = re.compile(r"^N[O0QC]?[:.;,?!]?$", re.I)
 # prefix letters (non-greedy) + 6 digits (OCR look-alikes allowed) + optional "-1" suffix
-VALUE_RE = re.compile(r"^([A-Z]{0,3}?)([0-9OZIL]{6})(?:[-\u2013\u2014_~]+(\d{1,2}))?")
+VALUE_RE = re.compile(r"^([A-Z]{0,3}?)([0-9OZIL]{6})(?![0-9])(?:[-\u2013\u2014_~]+(\d{1,2}))?")
 STRICT_RE = re.compile(r"^S?C\d{6}(-\d{1,2})?$")   # e.g. C265537, SC260398, C265981-1
 DIGIT_FIX = str.maketrans("OZIL", "0211")
 
@@ -63,6 +63,8 @@ def _norm_value(val: str) -> str:
     if not v:
         return ""
     prefix, digits, suffix = v.group(1), v.group(2).translate(DIGIT_FIX), v.group(3)
+    if digits == "000000":                           # "OOOOOO" garbage from lines/boxes, never a real number
+        return ""
     if prefix not in ("C", "SC"):                    # junk letters, e.g. "GC" -> "C"
         if prefix.endswith("SC"):
             prefix = "SC"
@@ -88,6 +90,8 @@ def _parse_loose(text: str) -> str:
     """Fallback when the 'INVOICE NO' label itself was misread: find C######(-#) anywhere."""
     t = text.upper().replace("$", "S").replace("\u20ac", "C")
     for m in LOOSE_RE.finditer(t):
+        if m.group(2).translate(DIGIT_FIX) == "000000":
+            continue
         return m.group(1) + m.group(2).translate(DIGIT_FIX) + (f"-{m.group(3)}" if m.group(3) else "")
     return ""
 
@@ -293,12 +297,49 @@ def _digits(v: str) -> str:
     return re.sub(r"\D", "", v.split("-")[0])
 
 
+def _clean_line(line: Image.Image) -> Image.Image:
+    """Keep only the text row of a line crop: erase table rules, drop slivers of the rows above / below and
+    add a white margin. A table border or half of 'INVOICE DATE' inside the crop is what blanks psm 7 / 8."""
+    g = ImageOps.autocontrast(line.convert("L"))
+    W, H = g.size
+
+    def ink(im):
+        return im.point(lambda p: 255 if p < 150 else 0)
+
+    cols = ink(g).resize((W, 1), Image.BOX).tobytes()       # share of ink per column (0..255)
+    for x, v in enumerate(cols):
+        if v > 190:                                         # vertical rule: ink over >75% of the height
+            g.paste(255, (max(x - 1, 0), 0, min(x + 2, W), H))
+    rows = ink(g).resize((1, H), Image.BOX).tobytes()
+    for y, v in enumerate(rows):
+        if v > 140:                                         # horizontal rule: no text row is >55% ink
+            g.paste(255, (0, max(y - 1, 0), W, min(y + 2, H)))
+    rows = ink(g).resize((1, H), Image.BOX).tobytes()
+    bands, start = [], None
+    for y, v in enumerate(rows + b"\0"):
+        if v > 2 and start is None:
+            start = y
+        elif v <= 2 and start is not None:
+            bands.append((start, y))
+            start = None
+    if bands:
+        y0, y1 = max(bands, key=lambda b: sum(rows[b[0]:b[1]]))
+        g = g.crop((0, max(y0 - 3, 0), W, min(y1 + 3, H)))
+    return ImageOps.expand(g, border=16, fill=255)
+
+
 def _confirm(view: PageView, box, locator: str = "", loose: bool = False):
     """Render ONLY the INVOICE NO line at full resolution and read it. Accepts only when several crop reads
     agree, nothing competes, the number read on its own (no label/colon) backs the same spelling and, when
     a locator read exists, its digits agree. Returns (value, box, other_values, line_image) or None."""
     W, H = view.size
     line = view.clip((box[0] / W, box[1] / H, box[2] / W, box[3] / H), FULL_DPI)
+    got = _verify(line, locator, loose) or _verify(_clean_line(line), locator, loose)
+    return (got[0], box, got[1], line) if got else None
+
+
+def _verify(line: Image.Image, locator: str, loose: bool):
+    """The acceptance test for one line image. Returns (value, other_values) or None."""
     whole = (0, 0, line.width, line.height)
     reads = [r for r in _read_box(line, whole, binarize=False, stop_votes=3, quick=True, loose=loose) if r]
     strict = Counter(r for r in reads if STRICT_RE.match(r))
@@ -315,7 +356,7 @@ def _confirm(view: PageView, box, locator: str = "", loose: bool = False):
     tok = Counter(r for r in _token_reads(line, whole, quick=True) if STRICT_RE.match(r))
     if tok.get(best, 0) < 1 or any(c >= tok[best] for v, c in tok.items() if v != best):
         return None
-    return best, box, [v for v, _ in ranked[1:4]], line
+    return best, [v for v, _ in ranked[1:4]]
 
 
 LOOSE_REGION = (0.68, 0.38, 1.0, 0.80)   # certificate forms (AANZ, Form E ...) print the number in the right-hand
@@ -329,26 +370,27 @@ def _find_number_box(view: PageView):
     k = LOOSE_DPI / FULL_DPI
     rx0, ry0 = int(W * LOOSE_REGION[0]), int(H * LOOSE_REGION[1])
     region = view.clip(LOOSE_REGION, LOOSE_DPI)
-    d = pytesseract.image_to_data(region, config="--psm 6", output_type=pytesseract.Output.DICT)
-    for i, w in enumerate(d["text"]):
-        val = _parse_loose(w.strip())
-        if val and STRICT_RE.match(val):
-            x, y = d["left"][i] / k + rx0, d["top"][i] / k + ry0
-            wd, ht = d["width"][i] / k, max(d["height"][i] / k, 10)
-            # small left margin (table border stays out), right margin keeps a '-1' that was split off
-            return (int(max(x - 0.35 * ht, 0)), int(max(y - 0.25 * ht, 0)),
-                    int(min(x + wd + 1.0 * ht, W)), int(min(y + 1.1 * ht, H))), val
+    for psm in (6, 11):                                     # 11 (sparse text) copes better with table rules
+        d = pytesseract.image_to_data(region, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
+        for i, w in enumerate(d["text"]):
+            val = _parse_loose(w.strip())
+            if val and STRICT_RE.match(val):
+                x, y = d["left"][i] / k + rx0, d["top"][i] / k + ry0
+                wd, ht = d["width"][i] / k, max(d["height"][i] / k, 10)
+                # small left margin (table border stays out), right margin keeps a '-1' that was split off
+                return (int(max(x - 0.35 * ht, 0)), int(max(y - 0.25 * ht, 0)),
+                        int(min(x + wd + 1.0 * ht, W)), int(min(y + 1.1 * ht, H))), val
     return None
 
 
-def _fast_read(view: PageView):
+def _fast_read(view: PageView, use_hint: bool = True):
     """FAST PATH. Renders only small pieces of the page, never the whole page:
     1. remembered position of the number (from the previous page/file) -> read just that spot;
     2. 'INVOICE NO: ...' label: render the middle of the page at 180 dpi, locate the label, read that line at 300;
     3. certificate forms without that label: locate the number in the right-hand column, read it at 300.
     Returns (value, box_on_page, other_values, line_image) or None when it is not clear-cut."""
     W, H = view.size
-    h = _HINT
+    h = _HINT if use_hint else {"page": 0, "rect": None, "miss": 0}
     rect = h["rect"]
     if rect and h["page"] == view.no:
         got = _confirm(view, (int(rect[0] * W), int(rect[1] * H), int(rect[2] * W), int(rect[3] * H)),
@@ -388,6 +430,14 @@ def _fast_read(view: PageView):
 def _line_picture(img: Image.Image, d, box=None) -> bytes:
     """PNG of the invoice line (or the usual area of the page) so the user can eyeball it."""
     box = box or _label_box(img, d)
+    if not box:                                             # certificate form: show the bare number instead
+        for i, w in enumerate(d["text"]):
+            if _parse_loose(w.strip()):
+                x, y, wd, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
+                box = (max(x - h, 0), max(y - 2 * h, 0), min(x + wd + h, img.width), min(y + 3 * h, img.height))
+                buf = io.BytesIO()
+                img.crop(box).convert("L").save(buf, "PNG", optimize=True)
+                return buf.getvalue()
     if box:
         box = (max(box[0] - 8, 0), box[1] + 6, int(box[0] + img.width * 0.40), box[3] - 8)
     else:                                                   # label not found: show where it normally is
@@ -402,7 +452,10 @@ def _line_picture(img: Image.Image, d, box=None) -> bytes:
 
 def _line_picture_from(line: Image.Image, page_w: int) -> bytes:
     """PNG of the invoice line from the small image the fast path already rendered (same crop as _line_picture)."""
-    crop = line.crop((0, 6, min(line.width, int(page_w * 0.40)), max(line.height - 8, 7))).convert("L")
+    if line.width < page_w * 0.3:                           # bare number (certificate form): tight box, don't trim it
+        crop = ImageOps.expand(line.convert("L"), border=10, fill=255)
+    else:
+        crop = line.crop((0, 6, min(line.width, int(page_w * 0.40)), max(line.height - 8, 7))).convert("L")
     crop = crop.resize((max(int(crop.width * 0.6), 1), max(int(crop.height * 0.6), 1)), Image.LANCZOS)
     buf = io.BytesIO()
     crop.save(buf, "PNG", optimize=True)
@@ -471,6 +524,40 @@ def _rescue(img: Image.Image) -> list[str]:
     return out
 
 
+_FORM_WORDS = ("INVOICE", "CERTIFICATE", "ORIGIN", "CAMBODIA", "TOTAL", "GOODS", "COUNTRY", "DECLARATION",
+               "QUANTITY", "EXPORTER", "CARTONS", "PHNOM")
+
+
+def _word_hits(img: Image.Image) -> int:
+    text = pytesseract.image_to_string(img, config="--psm 3").upper()
+    return sum(w in text for w in _FORM_WORDS)
+
+
+def _turn(img: Image.Image) -> int:
+    """Degrees (0 / 90 / 180 / 270) needed to make the page upright. An upright page costs one small OCR."""
+    small = img.resize((img.width // 3, img.height // 3), Image.LANCZOS)     # ~100 dpi
+    best, hits = 0, _word_hits(small)
+    if hits >= 3:
+        return 0
+    for angle in (180, 90, 270):
+        n = _word_hits(small.rotate(angle, expand=True))
+        if n >= 3 and n > hits:
+            best, hits = angle, n
+    return best
+
+
+def _skew_angle(img: Image.Image) -> float:
+    """Tilt correction in degrees: the angle at which text rows give the sharpest row profile."""
+    small = img.resize((600, max(int(img.height * 600 / img.width), 1)), Image.BOX)
+    mask = small.point(lambda p: 255 if p < 150 else 0)
+
+    def sharpness(a):
+        rows = mask.rotate(a, resample=Image.BILINEAR).resize((1, mask.height), Image.BOX).tobytes()
+        return sum((x - y) ** 2 for x, y in zip(rows, rows[1:]))
+
+    return max((i * 0.25 for i in range(-20, 21)), key=sharpness)
+
+
 def _extract_view(view: PageView):
     """Read ONE page. Returns a Result, or None when nothing at all could be read."""
     page_no = view.no
@@ -485,6 +572,20 @@ def _extract_view(view: PageView):
         return Result(val, "ok", "fast", page_no, " | ".join(others), _line_picture_from(line, view.size[0]))
 
     img = view.full()                                   # careful path: now the whole page is needed
+    # upside-down / sideways / tilted scans: straighten a copy first, then try the fast path again
+    turn = _turn(img)
+    if turn:
+        img = img.rotate(turn, expand=True)
+    tilt = _skew_angle(img)
+    if abs(tilt) < 0.75:
+        tilt = 0.0
+    else:
+        img = img.rotate(tilt, resample=Image.BICUBIC, fillcolor=255)
+    if turn or tilt:
+        fast = _fast_read(PageView(page_no, "", full=img), use_hint=False)
+        if fast:
+            val, _fbox, others, line = fast
+            return Result(val, "ok", "fast", page_no, " | ".join(others), _line_picture_from(line, img.width))
     # Scans differ in quality: try the page as rendered, then enlarged / sharpened copies.
     # Two reads only count as agreeing when they come from independent sources
     # (a different image variant, or page-level vs. cropped-line reading).
