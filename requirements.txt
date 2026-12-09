@@ -11,3 +11,4 @@ openpyxl
 pypdfium2
 playwright>=1.44
 python-dotenv>=1.0
+pypdf
