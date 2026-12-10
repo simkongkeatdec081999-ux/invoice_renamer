@@ -8,9 +8,12 @@ replacing the totals / carton lines with the figures from the ETD Excel.
 
 What it does
 ------------
-1. Reads the ETD Excel (columns Ctns / PCS / KGS / CBM and the invoice no. in
-   the "ship to code" column) -> expected figures per invoice.
-2. Reads the combined FCR PDF: description block per invoice (INV.NO.Cxxxxxx)
+1. Reads ONE OR MORE ETD Excel files (every sheet; columns Ctns / PCS / KGS / CBM
+   and the invoice no. in the "ship to code" column) -> expected figures per
+   invoice. Several rows of the same invoice are added up; a row with a blank
+   "ship to code" but the same S/O no. as the row above belongs to that invoice.
+   Identical invoices repeated in several sheets/files are counted once.
+2. Reads ONE OR MORE combined FCR PDFs (byte-identical uploads are skipped): description block per invoice (INV.NO.Cxxxxxx)
    and every carton line (cartons, kgs, cbm).
 3. Gives each invoice its carton lines (in PDF order, until the ETD carton
    count is reached) and CHECKS cartons / kgs / cbm against the ETD.
@@ -19,6 +22,7 @@ What it does
    (set REMOVE_STAMP = True to strip it instead).
 """
 import csv
+import hashlib
 import os
 import re
 
@@ -82,35 +86,82 @@ def blk(n, y, text):
 
 
 # --------------------------------------------------------------------------
-# 1. ETD Excel
+# 1. ETD Excel (one or many files, every sheet)
 # --------------------------------------------------------------------------
-def read_etd(path):
-    """Return {invoice_no: dict(ctns, pcs, kgs, cbm, so, po)}"""
-    wb = load_workbook(path, data_only=True)
-    for ws in wb.worksheets:
-        rows = list(ws.iter_rows(values_only=True))
-        for hi, row in enumerate(rows):
-            hdr = {str(v).strip().lower(): i for i, v in enumerate(row) if v is not None}
-            if {'ctns', 'pcs', 'kgs', 'cbm'} <= set(hdr):
-                out = {}
-                for r in rows[hi + 1:]:
-                    if not any(v not in (None, '') for v in r):
-                        if out:
-                            break
-                        continue
-                    inv = None
-                    if 'ship to code' in hdr and r[hdr['ship to code']]:
-                        inv = str(r[hdr['ship to code']]).strip().upper()
-                    if not inv or not INV_RE.match(inv):
-                        inv = next((str(v).strip().upper() for v in r if v and INV_RE.match(str(v).strip().upper())), None)
-                    if not inv:
-                        continue
-                    g = lambda k: r[hdr[k]] if k in hdr else None
-                    out[inv] = dict(ctns=int(g('ctns')), pcs=int(g('pcs')), kgs=float(g('kgs')),
-                                    cbm=float(g('cbm')), so=g('s/o no.'), po=g('po#'))
+def _etd_tables(ws):
+    """All loading-plan tables found on one sheet -> list of {invoice: figures}."""
+    rows = list(ws.iter_rows(values_only=True))
+    tables, hi = [], 0
+    while hi < len(rows):
+        hdr = {str(v).strip().lower(): i for i, v in enumerate(rows[hi]) if v is not None}
+        hi += 1
+        if not {'ctns', 'pcs', 'kgs', 'cbm'} <= set(hdr):
+            continue
+        out, prev_inv, prev_so = {}, None, None
+        while hi < len(rows):
+            r = rows[hi]
+            hi += 1
+            if not any(v not in (None, '') for v in r):
                 if out:
-                    return out
-    raise ValueError('ETD: could not find a table with Ctns / PCS / KGS / CBM columns.')
+                    break
+                continue
+            g = lambda k: r[hdr[k]] if k in hdr else None
+            inv = None
+            if 'ship to code' in hdr and r[hdr['ship to code']]:
+                inv = str(r[hdr['ship to code']]).strip().upper()
+            if not inv or not INV_RE.match(inv):
+                inv = next((str(v).strip().upper() for v in r if v and INV_RE.match(str(v).strip().upper())), None)
+            so = g('s/o no.')
+            if not inv and prev_inv and so not in (None, '') and so == prev_so:
+                inv = prev_inv                      # continuation row (blank ship-to, same S/O)
+            if not inv:
+                continue
+            try:
+                ctns, pcs, kgs, cbm = int(g('ctns')), int(g('pcs')), float(g('kgs')), float(g('cbm'))
+            except (TypeError, ValueError):
+                continue
+            if inv in out:
+                e = out[inv]
+                e['ctns'] += ctns
+                e['pcs'] += pcs
+                e['kgs'] = round(e['kgs'] + kgs, 3)
+                e['cbm'] = round(e['cbm'] + cbm, 3)
+            else:
+                out[inv] = dict(ctns=ctns, pcs=pcs, kgs=kgs, cbm=cbm, so=so, po=g('po#'))
+            prev_inv, prev_so = inv, so
+        if out:
+            tables.append(out)
+    return tables
+
+
+def _same_figures(a, b):
+    return (a['ctns'] == b['ctns'] and a['pcs'] == b['pcs']
+            and abs(a['kgs'] - b['kgs']) < 5e-4 and abs(a['cbm'] - b['cbm']) < 5e-4)
+
+
+def _merge_etd(dest, tab, src, log):
+    for inv, e in tab.items():
+        if inv not in dest:
+            dest[inv] = e
+        elif _same_figures(dest[inv], e):
+            log(f'-- ETD {src}: {inv} already loaded with identical figures - counted once')
+        else:
+            log(f'!! ETD {src}: {inv} has DIFFERENT figures than an earlier ETD '
+                f'({e["ctns"]} ctns {e["kgs"]:.3f} kg vs {dest[inv]["ctns"]} ctns {dest[inv]["kgs"]:.3f} kg) '
+                f'- keeping the first one')
+
+
+def read_etd(path, log=print, name=None):
+    """Return {invoice_no: dict(ctns, pcs, kgs, cbm, so, po)} merged over all sheets of one workbook."""
+    name = name or os.path.basename(path)
+    wb = load_workbook(path, data_only=True)
+    out = {}
+    for ws in wb.worksheets:
+        for tab in _etd_tables(ws):
+            _merge_etd(out, tab, f'{name} [{ws.title}]', log)
+    if not out:
+        raise ValueError('ETD: could not find a table with Ctns / PCS / KGS / CBM columns.')
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -288,50 +339,113 @@ def build_pdf(src, inv, desc_lines, cartons, pcs, out_path, receipt):
 
 
 # --------------------------------------------------------------------------
-# 4. run everything
+# 4. run everything (many PDFs x many ETDs)
 # --------------------------------------------------------------------------
-def run(pdf_path, etd_path, out_dir, force=False, log=print):
-    os.makedirs(out_dir, exist_ok=True)
-    etd = read_etd(etd_path)
-    fcr = read_fcr(pdf_path)
-    log(f'ETD invoices : {", ".join(etd)}')
-    log(f'FCR invoices : {", ".join(i for i, _ in fcr["groups"])}  (receipt {fcr["receipt"]})')
+def _file_md5(path):
+    with open(path, 'rb') as f:
+        return hashlib.md5(f.read()).hexdigest()
 
-    results, pos = [], 0
-    rows = fcr['rows']
-    for inv, desc in fcr['groups']:
-        e = etd.get(inv)
-        if e is None:
-            log(f'!! {inv}: not in ETD - skipped')
-            results.append((inv, 'NOT IN ETD', '', '', '', ''))
-            # still consume its cartons is impossible without ETD count -> stop allocation safely
-            break
-        got, cartons = 0, []
-        while got < e['ctns'] and pos < len(rows):
-            cartons.append(rows[pos]); got += rows[pos][0]; pos += 1
-        ct = sum(c[0] for c in cartons)
-        kg = round(sum(c[1] for c in cartons), 3)
-        cb = round(sum(c[2] for c in cartons), 3)
-        ok = ct == e['ctns'] and abs(kg - e['kgs']) < 5e-4 and abs(cb - e['cbm']) < 5e-4
-        status = 'OK' if ok else 'MISMATCH'
-        out = os.path.join(out_dir, f'{inv}_FCR_{fcr["receipt"]}.pdf')
-        if ok or force:
-            build_pdf(pdf_path, inv, desc, cartons, e['pcs'], out, fcr['receipt'])
-            made = out
-        else:
+
+def _unique(path, used):
+    base, ext = os.path.splitext(path)
+    cand, n = path, 2
+    while cand.lower() in used:
+        cand = f'{base}_{n}{ext}'
+        n += 1
+    used.add(cand.lower())
+    return cand
+
+
+def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=None, etd_names=None):
+    """Split every combined FCR PDF, checking against ALL ETD files together.
+    One bad file never stops the others. Returns a list of
+    (pdf_name, invoice, status, cartons, kgs, cbm, out_path)."""
+    os.makedirs(out_dir, exist_ok=True)
+    pdf_names = pdf_names or [os.path.basename(p) for p in pdf_paths]
+    etd_names = etd_names or [os.path.basename(p) for p in etd_paths]
+
+    # ---- ETD: merge all files / sheets ----
+    etd = {}
+    for p, n in zip(etd_paths, etd_names):
+        try:
+            tab = read_etd(p, log, n)
+        except Exception as ex:
+            log(f'!! ETD {n}: {ex} - file ignored')
+            continue
+        log(f'ETD {n}: {", ".join(tab)}')
+        _merge_etd(etd, tab, n, log)
+    if not etd:
+        raise ValueError('No usable ETD: none of the Excel files has a Ctns / PCS / KGS / CBM table with invoice numbers.')
+    log(f'ETD invoices (all files): {", ".join(etd)}')
+
+    # ---- every PDF ----
+    results, found, used, seen = [], set(), set(), {}
+    for pdf_path, pname in zip(pdf_paths, pdf_names):
+        h = _file_md5(pdf_path)
+        if h in seen:
+            log(f'-- {pname}: identical to {seen[h]} - skipped')
+            results.append((pname, '', 'DUPLICATE FILE', '', '', '', ''))
+            continue
+        seen[h] = pname
+        try:
+            fcr = read_fcr(pdf_path)
+        except Exception as ex:
+            log(f'!! {pname}: cannot read - {ex}')
+            results.append((pname, '', 'READ ERROR', '', '', '', ''))
+            continue
+        log(f'{pname}: invoices {", ".join(i for i, _ in fcr["groups"])}  (receipt {fcr["receipt"]})')
+
+        pos, rows, stop = 0, fcr['rows'], False
+        for inv, desc in fcr['groups']:
+            if stop:
+                log(f'!! {pname} / {inv}: skipped (an earlier invoice in this PDF is not in the ETD)')
+                results.append((pname, inv, 'SKIPPED', '', '', '', ''))
+                continue
+            e = etd.get(inv)
+            if e is None:
+                log(f'!! {pname} / {inv}: not in any ETD - skipped')
+                results.append((pname, inv, 'NOT IN ETD', '', '', '', ''))
+                stop = True       # carton lines can't be allocated without the ETD carton count
+                continue
+            found.add(inv)
+            got, cartons = 0, []
+            while got < e['ctns'] and pos < len(rows):
+                cartons.append(rows[pos]); got += rows[pos][0]; pos += 1
+            ct = sum(c[0] for c in cartons)
+            kg = round(sum(c[1] for c in cartons), 3)
+            cb = round(sum(c[2] for c in cartons), 3)
+            ok = ct == e['ctns'] and abs(kg - e['kgs']) < 5e-4 and abs(cb - e['cbm']) < 5e-4
+            status = 'OK' if ok else 'MISMATCH'
             made = '(not written)'
-        log(f'{inv}: FCR {ct} ctns {kg:.3f} kg {cb:.3f} cbm | ETD {e["ctns"]} ctns {e["kgs"]:.3f} kg '
-            f'{e["cbm"]:.3f} cbm -> {status}  {made}')
-        results.append((inv, status, ct, kg, cb, made))
-    missing = [i for i in etd if i not in [g[0] for g in fcr['groups']]]
-    for i in missing:
-        log(f'!! {i}: in ETD but not found in the FCR PDF')
-        results.append((i, 'NOT IN FCR', '', '', '', ''))
-    if pos != len(rows):
-        log(f'!! {len(rows) - pos} carton line(s) in the FCR were not used - check the file')
-    with open(os.path.join(out_dir, 'split_report.csv'), 'w', newline='', encoding='utf-8') as f:
+            if ok or force:
+                out = _unique(os.path.join(out_dir, f'{inv}_FCR_{fcr["receipt"]}.pdf'), used)
+                try:
+                    build_pdf(pdf_path, inv, desc, cartons, e['pcs'], out, fcr['receipt'])
+                    made = out
+                except Exception as ex:
+                    status, made = 'ERROR', '(not written)'
+                    log(f'!! {pname} / {inv}: {ex}')
+            log(f'{pname} / {inv}: FCR {ct} ctns {kg:.3f} kg {cb:.3f} cbm | ETD {e["ctns"]} ctns '
+                f'{e["kgs"]:.3f} kg {e["cbm"]:.3f} cbm -> {status}  {made}')
+            results.append((pname, inv, status, ct, kg, cb, made))
+        if pos != len(rows) and not stop:
+            log(f'!! {pname}: {len(rows) - pos} carton line(s) in the FCR were not used - check the file')
+
+    for inv in etd:
+        if inv not in found:
+            log(f'!! {inv}: in ETD but not found in any FCR PDF')
+            results.append(('', inv, 'NOT IN FCR', '', '', '', ''))
+
+    report = os.path.join(out_dir, 'split_report.csv')
+    with open(report, 'w', newline='', encoding='utf-8') as f:
         wr = csv.writer(f)
-        wr.writerow(['invoice', 'status', 'cartons', 'kgs', 'cbm', 'file'])
+        wr.writerow(['pdf', 'invoice', 'status', 'cartons', 'kgs', 'cbm', 'file'])
         wr.writerows(results)
-    log(f'Done. Report: {os.path.join(out_dir, "split_report.csv")}')
+    log(f'Done. Report: {report}')
     return results
+
+
+def run(pdf_path, etd_path, out_dir, force=False, log=print):
+    """Single PDF + single ETD (kept for backward compatibility)."""
+    res = run_many([pdf_path], [etd_path], out_dir, force=force, log=log)
+    return [r[1:] for r in res]
