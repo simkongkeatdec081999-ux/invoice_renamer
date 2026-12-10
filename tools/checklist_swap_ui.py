@@ -18,11 +18,32 @@ def render():
 
     up = st.file_uploader("Template checklist PDF", type=["pdf"], key=K + "pdf")
     c1, c2 = st.columns(2)
+    with c2:
+        shot = st.file_uploader("📸 Screenshot of the numbers (click here, then Ctrl+V to paste)",
+                                type=["png", "jpg", "jpeg"], accept_multiple_files=True,
+                                key=K + "img")
+        nfile = st.file_uploader("...or upload a .txt list", type=["txt"], key=K + "txt")
+        done = st.session_state.setdefault(K + "done", set())
+        for im in shot or []:
+            sig = (im.name, im.size)
+            if sig in done:
+                continue
+            done.add(sig)
+            try:
+                found = cs.numbers_from_image(im.getvalue())
+            except Exception as e:
+                st.error(f"{im.name}: {e}")
+                continue
+            if found:
+                cur = st.session_state.get(K + "nums", "").strip()
+                st.session_state[K + "nums"] = (cur + "\n" if cur else "") + "\n".join(found)
+                st.rerun()
+            else:
+                st.warning(f"{im.name}: no invoice numbers found.")
     with c1:
         txt = st.text_area("Invoice numbers (one per line, or separated by comma/space)",
                            height=220, key=K + "nums", placeholder="C266466\nC266849\nC266985-1")
-    with c2:
-        nfile = st.file_uploader("...or upload a .txt list", type=["txt"], key=K + "txt")
+        st.caption("Numbers read from a screenshot are added here - check them before creating.")
 
     old = ""
     if up is not None:
@@ -35,7 +56,7 @@ def render():
         old = st.text_input("Number to replace", value=old, key=K + "old")
 
     raw = txt + ("\n" + nfile.getvalue().decode("utf-8", "ignore") if nfile else "")
-    nums = list(dict.fromkeys(x for x in re.split(r"[\s,;]+", raw) if x))   # unique, keep order
+    nums = list(dict.fromkeys(x.upper() for x in re.split(r"[\s,;]+", raw) if x))   # upper-case, unique, keep order
     if nums:
         st.write(f"**{len(nums)}** invoice number(s) to create.")
 
