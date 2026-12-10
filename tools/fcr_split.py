@@ -85,6 +85,16 @@ def blk(n, y, text):
     return f'/P <</MCID {n}>> BDC BT\r\n1 0 0 1 51.12 {y:.2f} Tm\r\n[({esc(text)})] TJ\r\nET\r\n EMC '
 
 
+def _norm(v):
+    """Normalise a PO / article / order number so ETD cells and PDF text compare equal."""
+    if v is None:
+        return ''
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    t = str(v).strip().upper()
+    return t.lstrip('0') if t.isdigit() else t
+
+
 # --------------------------------------------------------------------------
 # 1. ETD Excel (one or many files, every sheet)
 # --------------------------------------------------------------------------
@@ -127,7 +137,11 @@ def _etd_tables(ws):
                 e['kgs'] = round(e['kgs'] + kgs, 3)
                 e['cbm'] = round(e['cbm'] + cbm, 3)
             else:
-                out[inv] = dict(ctns=ctns, pcs=pcs, kgs=kgs, cbm=cbm, so=so, po=g('po#'))
+                e = out[inv] = dict(ctns=ctns, pcs=pcs, kgs=kgs, cbm=cbm, so=so, po=g('po#'),
+                                    pos=set(), arts=set(), orders=set())
+            for key, col in (('pos', 'po#'), ('arts', 'sku'), ('orders', 'order')):
+                if _norm(g(col)):
+                    e[key].add(_norm(g(col)))
             prev_inv, prev_so = inv, so
         if out:
             tables.append(out)
@@ -215,10 +229,11 @@ def read_fcr(path):
             cur = []
     inv_groups = []
     for g in groups:
-        m = re.search(r'INV\.NO\.([A-Z]\d+)', ''.join(g))
-        if not m:
-            raise ValueError('Could not find INV.NO. in description block:\n' + '\n'.join(g))
-        inv_groups.append((m[1], g))
+        m = re.search(r'INV\.\s*NO\.\s*([A-Z]\d+)', ''.join(g))
+        mi = re.match(r'(\d{10})\s+(\S+)\s+(\d+)', g[-1].strip())
+        ids = dict(po=_norm(mi[1]) if mi else '', art=_norm(mi[2]) if mi else '',
+                   order=_norm(mi[3]) if mi else '')
+        inv_groups.append((m[1] if m else None, g, ids))   # inv is None when the text has no INV.NO.
     return dict(reader=rd, rows=rows, groups=inv_groups, total=total_line, receipt=receipt or 'FCR')
 
 
@@ -356,6 +371,19 @@ def _unique(path, used):
     return cand
 
 
+def _resolve_invoice(ids, etd):
+    """No INV.NO. in the PDF text -> find the invoice by PO#, then article, then customer order."""
+    cands = list(etd)
+    for key, field in (('po', 'pos'), ('art', 'arts'), ('order', 'orders')):
+        if ids.get(key):
+            hit = [i for i in cands if ids[key] in etd[i][field]]
+            if len(hit) == 1:
+                return hit[0], key
+            if hit:
+                cands = hit
+    return None, None
+
+
 def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=None, etd_names=None):
     """Split every combined FCR PDF, checking against ALL ETD files together.
     One bad file never stops the others. Returns a list of
@@ -393,14 +421,25 @@ def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=No
             log(f'!! {pname}: cannot read - {ex}')
             results.append((pname, '', 'READ ERROR', '', '', '', ''))
             continue
-        log(f'{pname}: invoices {", ".join(i for i, _ in fcr["groups"])}  (receipt {fcr["receipt"]})')
+        log(f'{pname}: invoices {", ".join(i or "(no INV.NO.)" for i, _, _ in fcr["groups"])}  (receipt {fcr["receipt"]})')
 
         pos, rows, stop = 0, fcr['rows'], False
-        for inv, desc in fcr['groups']:
+        for inv, desc, ids in fcr['groups']:
+            label = inv or f'(PO {ids["po"] or "?"})'
             if stop:
-                log(f'!! {pname} / {inv}: skipped (an earlier invoice in this PDF is not in the ETD)')
-                results.append((pname, inv, 'SKIPPED', '', '', '', ''))
+                log(f'!! {pname} / {label}: skipped (an earlier invoice in this PDF could not be matched)')
+                results.append((pname, label, 'SKIPPED', '', '', '', ''))
                 continue
+            if inv is None:                       # INV.NO. missing in the PDF text -> match via PO / article / order
+                inv, how = _resolve_invoice(ids, etd)
+                if inv:
+                    log(f'-- {pname} / {label}: no INV.NO. in the PDF - matched {inv} by {how.upper()} in the ETD')
+                else:
+                    log(f'!! {pname} / {label}: no INV.NO. in the PDF and PO {ids["po"]} / art {ids["art"]} / '
+                        f'order {ids["order"]} not found in any ETD - skipped')
+                    results.append((pname, label, 'INVOICE NOT FOUND', '', '', '', ''))
+                    stop = True
+                    continue
             e = etd.get(inv)
             if e is None:
                 log(f'!! {pname} / {inv}: not in any ETD - skipped')
