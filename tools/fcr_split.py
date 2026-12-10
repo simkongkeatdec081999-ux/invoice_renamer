@@ -25,7 +25,7 @@ import re
 
 from openpyxl import load_workbook
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, NameObject
+from pypdf.generic import ContentStream, DecodedStreamObject, NameObject
 
 # --------------------------------------------------------------------------
 # helpers
@@ -170,6 +170,50 @@ def read_fcr(path):
 
 
 # --------------------------------------------------------------------------
+# stamp removal (parses the content stream, no byte-layout assumptions)
+# --------------------------------------------------------------------------
+def _mul(m, n):
+    """Matrix product m x n (PDF order: m is applied first, then n)."""
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
+            e * A + f * C + E, e * B + f * D + F)
+
+
+def remove_stamp(page, writer, max_y=400, min_w=60, max_w=300, log=print):
+    """Delete stamp-sized images in the lower part of the page.
+    Every image found is logged with its position/width so the limits can be tuned."""
+    res = page['/Resources']
+    xobjs = res.get('/XObject')
+    xobjs = xobjs.get_object() if xobjs is not None else {}
+    cs = ContentStream(page.get_contents(), writer)
+    ctm, stack, keep, removed = (1, 0, 0, 1, 0, 0), [], [], []
+    for operands, op in cs.operations:
+        if op == b'q':
+            stack.append(ctm)
+        elif op == b'Q':
+            ctm = stack.pop() if stack else (1, 0, 0, 1, 0, 0)
+        elif op == b'cm':
+            ctm = _mul(tuple(float(x) for x in operands), ctm)
+        elif op == b'Do':
+            name = operands[0]
+            xo = xobjs.get(name)
+            if xo is not None and xo.get_object().get('/Subtype') == '/Image':
+                w_, h_, y_ = abs(ctm[0]), abs(ctm[3]), ctm[5]
+                log(f'   page 1 image {name}: x={ctm[4]:.0f} y={y_:.0f} w={w_:.0f} h={h_:.0f}')
+                if y_ < max_y and min_w <= w_ <= max_w:
+                    removed.append(name)
+                    continue                      # drop this Do
+        keep.append((operands, op))
+    cs.operations = keep
+    page.replace_contents(cs)
+    for nm in set(removed):
+        if nm in xobjs:
+            del xobjs[nm]
+    return removed
+
+
+# --------------------------------------------------------------------------
 # 3. build one PDF
 # --------------------------------------------------------------------------
 def build_pdf(src, inv, desc_lines, cartons, pcs, out_path, receipt):
@@ -195,25 +239,15 @@ def build_pdf(src, inv, desc_lines, cartons, pcs, out_path, receipt):
     s, n2 = re.subn(r'(TOTAL:\s+)[A-Z\- ]+( CARTONS ONLY)', lambda m: m[1] + words(ct) + m[2], s)
     if not (n1 and n2):
         raise ValueError('Page 1: total lines not found.')
-    removed = []
-
-    def drop_stamp(m):
-        # m[1] = y position of the picture, m[2] = its name; pictures in the lower half = stamp
-        if float(m[1]) < 400:
-            removed.append(m[2])
-            return ''
-        return m[0]
-    s = re.sub(r'/P <</MCID \d+>> BDC q\r\n[\d. ]+ re\r\nW\* n\r\n[\d.]+ 0 0 [\d.]+ [\d.]+ ([\d.]+) cm\r\n/(\w+) Do Q\r\n EMC ',
-               drop_stamp, s)
-    xo = p1['/Resources'].get('/XObject')
-    if xo is not None:
-        xo = xo.get_object()
-        for nm in set(removed):
-            if NameObject('/' + nm) in xo:
-                del xo[NameObject('/' + nm)]
     st = DecodedStreamObject()
     st.set_data(s.encode('latin1'))
     p1[NameObject('/Contents')] = w._add_object(st)
+
+    # remove the Maersk stamp (image) from page 1; fail loudly if nothing was removed
+    gone = remove_stamp(p1, w)
+    if not gone:
+        raise ValueError('Page 1: stamp image not found - nothing removed '
+                         '(see the "page 1 image" lines to adjust max_y / min_w / max_w).')
 
     # ---- page 2: attachment ----
     p2 = w.pages[1]
