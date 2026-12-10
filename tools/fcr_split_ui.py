@@ -79,7 +79,6 @@ def render():
                            mime="application/zip", key=K + "zip")
         for i, (name, data) in enumerate(res["files"].items()):
             st.download_button(f"⬇️ {name}", data, file_name=name, mime="application/pdf", key=f"{K}dl{i}")
-        st.info("The Maersk stamp is removed from page 1 (it certified the combined receipt). "
-                "Have the forwarder stamp and sign each split FCR.")
+        st.info("The Maersk stamp on page 1 is kept as in the original.")
     with st.expander("Log"):
         st.code("\n".join(res["logs"]))
