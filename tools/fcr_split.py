@@ -15,9 +15,8 @@ What it does
 3. Gives each invoice its carton lines (in PDF order, until the ETD carton
    count is reached) and CHECKS cartons / kgs / cbm against the ETD.
 4. Writes <invoice>_FCR_<receipt>.pdf  (page 1 + 1 attachment page).
-   The Maersk stamp is removed from page 1, because the original stamp
-   certified the combined receipt, not the new totals. Have the forwarder
-   stamp/sign each split receipt.
+   The Maersk stamp on page 1 is kept exactly as in the original
+   (set REMOVE_STAMP = True to strip it instead).
 """
 import csv
 import os
@@ -35,6 +34,9 @@ BLK = re.compile(
     r'(?:0 g\r\n0 G\r\n)?(?: -0\.048 Tc)?\[\((.*?)\)\] TJ\r\nET\r\n EMC ')
 ROW = re.compile(r'(\d+)\s+CARTONS\s*(.*?)\s*(\d+\.\d{3})\s+(\d+\.\d{3})\s*$')
 INV_RE = re.compile(r'^[A-Z]\d{5,}$')
+
+# Keep the Maersk stamp on page 1 exactly as in the original (set True to strip it instead)
+REMOVE_STAMP = False
 
 _ONES = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE', 'TEN',
          'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN', 'SIXTEEN', 'SEVENTEEN',
@@ -243,11 +245,12 @@ def build_pdf(src, inv, desc_lines, cartons, pcs, out_path, receipt):
     st.set_data(s.encode('latin1'))
     p1[NameObject('/Contents')] = w._add_object(st)
 
-    # remove the Maersk stamp (image) from page 1; fail loudly if nothing was removed
-    gone = remove_stamp(p1, w)
-    if not gone:
-        raise ValueError('Page 1: stamp image not found - nothing removed '
-                         '(see the "page 1 image" lines to adjust max_y / min_w / max_w).')
+    # the Maersk stamp is kept as it is in the original; strip it only if REMOVE_STAMP is True
+    if REMOVE_STAMP:
+        gone = remove_stamp(p1, w)
+        if not gone:
+            raise ValueError('Page 1: stamp image not found - nothing removed '
+                             '(see the "page 1 image" lines to adjust max_y / min_w / max_w).')
 
     # ---- page 2: attachment ----
     p2 = w.pages[1]
