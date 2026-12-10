@@ -85,3 +85,40 @@ def make_copy(template: bytes, old: str, new: str) -> bytes:
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
+
+
+# ---------------------------------------------------------------- screenshot OCR
+import re  # noqa: E402
+
+# the leading C is optional: OCR often loses it next to the PDF icon in a file list
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9])C?\s?(\d{6})(?:\s?-\s?(\d{1,2}))?(?![0-9])", re.I)
+
+
+def _ocr_text(img_bytes: bytes) -> str:
+    """Read text from an image. Uses rapidocr (pip only) if installed,
+    otherwise pytesseract (needs the tesseract program)."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        res, _ = RapidOCR()(img_bytes)
+        return "\n".join(r[1] for r in (res or []))
+    except ImportError:
+        pass
+    try:
+        import pytesseract
+        from PIL import Image
+        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        im = im.resize((im.width * 2, im.height * 2))
+        return pytesseract.image_to_string(im, config="--psm 6")
+    except ImportError:
+        raise RuntimeError("No OCR engine installed. Add 'rapidocr-onnxruntime' "
+                           "to requirements.txt.")
+
+
+def numbers_from_image(img_bytes: bytes) -> list:
+    """Invoice numbers like C266985 or C266985-1 found in a screenshot."""
+    out = []
+    for m in _NUM_RE.finditer(_ocr_text(img_bytes)):
+        n = "C" + m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+        if n not in out:
+            out.append(n)
+    return out
