@@ -185,14 +185,13 @@ def read_fcr(path):
     rd = PdfReader(path)
     if len(rd.pages) < 2:
         raise ValueError('FCR PDF needs a page 1 plus at least one attachment page.')
-    rows, desc, total_line, receipt = [], [], None, None
-    state = None  # None -> before data, 'desc' -> collecting description, 'rows' -> carton rows
+    rows, ev, total_line, receipt = [], [], None, None
     for pi in range(1, len(rd.pages)):
         s = rd.pages[pi].get_contents().get_data().decode('latin1')
         blocks = [(int(m[1]), unesc(m[4])) for m in BLK.finditer(s)]
         if not blocks:
             raise ValueError(f'Page {pi + 1}: text layout not recognised (is this the Excel-made FCR?).')
-        in_data = pi > 1 and False
+        in_data = False
         for _, t in blocks:
             mr = re.search(r'Receipt No\.:\s+(\S+)', t)
             if mr and not receipt:
@@ -214,19 +213,21 @@ def read_fcr(path):
             m = ROW.search(t)
             if m:
                 rows.append((int(m[1]), float(m[3]), float(m[4])))
-                if state is None:
-                    state = 'desc'            # the "AS PER PACKING LIST" row starts the description summary
-                else:
-                    state = 'rows'
-            elif t.strip() and state == 'desc':
-                desc.append(t[40:].rstrip())
-    # description groups end at the PO line
-    groups, cur = [], []
-    for d in desc:
+                ev.append(('row', len(rows) - 1, m[2].strip()))
+            elif t.strip() and ev:
+                ev.append(('line', t[40:].rstrip()))
+
+    # The description summary (one group per invoice, each closed by its PO line) can be so long that it
+    # runs past the first carton rows, so text printed beside a carton row belongs to it as well.
+    groups, cur, last_po = [], [], -1
+    for k, e in enumerate(ev):
+        d = e[1] if e[0] == 'line' else e[2]
+        if e[0] == 'row' and (not d or 'CTNS OF' in d):
+            continue
         cur.append(d)
         if re.match(r'\d{10}\s', d):
             groups.append(cur)
-            cur = []
+            cur, last_po = [], k
     inv_groups = []
     for g in groups:
         m = re.search(r'INV\.\s*NO\.\s*([A-Z]\d+)', ''.join(g))
@@ -234,7 +235,28 @@ def read_fcr(path):
         ids = dict(po=_norm(mi[1]) if mi else '', art=_norm(mi[2]) if mi else '',
                    order=_norm(mi[3]) if mi else '')
         inv_groups.append((m[1] if m else None, g, ids))   # inv is None when the text has no INV.NO.
-    return dict(reader=rd, rows=rows, groups=inv_groups, total=total_line, receipt=receipt or 'FCR')
+
+    # Where each invoice's carton block starts in the carton-line list: after the summary, the first
+    # carton line of every block carries the block's description text (the first block starts at line 0).
+    starts, prev_txt, ent = [0], None, []
+    for e in ev[last_po + 1:]:
+        if e[0] == 'row':
+            ent.append([e[1], [e[2]]] if e[2] else None)
+            if e[2]:
+                continue
+        elif ent and ent[-1]:
+            ent[-1][1].append(e[1])
+    ent = [x for x in ent if x]
+    for ridx, txt in ent:
+        full = ''.join(txt)
+        if full == prev_txt:
+            continue                                  # same description repeated on the next line = same block
+        starts.append(ridx)
+        prev_txt = full
+    if len(starts) != len(inv_groups):
+        starts = None                                 # could not split the carton list by itself -> ETD counts decide
+    return dict(reader=rd, rows=rows, groups=inv_groups, total=total_line, receipt=receipt or 'FCR',
+                starts=starts)
 
 
 # --------------------------------------------------------------------------
@@ -424,7 +446,12 @@ def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=No
         log(f'{pname}: invoices {", ".join(i or "(no INV.NO.)" for i, _, _ in fcr["groups"])}  (receipt {fcr["receipt"]})')
 
         pos, rows, stop = 0, fcr['rows'], False
-        for inv, desc, ids in fcr['groups']:
+        starts = fcr['starts']
+        if starts:
+            log(f'-- {pname}: carton lines split by the PDF itself ({len(starts)} blocks) - an invoice missing '
+                f'from the ETD no longer blocks the others')
+        ends = (starts[1:] + [len(rows)]) if starts else None
+        for gi, (inv, desc, ids) in enumerate(fcr['groups']):
             label = inv or f'(PO {ids["po"] or "?"})'
             if stop:
                 log(f'!! {pname} / {label}: skipped (an earlier invoice in this PDF could not be matched)')
@@ -438,18 +465,21 @@ def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=No
                     log(f'!! {pname} / {label}: no INV.NO. in the PDF and PO {ids["po"]} / art {ids["art"]} / '
                         f'order {ids["order"]} not found in any ETD - skipped')
                     results.append((pname, label, 'INVOICE NOT FOUND', '', '', '', ''))
-                    stop = True
+                    stop = not starts
                     continue
             e = etd.get(inv)
             if e is None:
                 log(f'!! {pname} / {inv}: not in any ETD - skipped')
                 results.append((pname, inv, 'NOT IN ETD', '', '', '', ''))
-                stop = True       # carton lines can't be allocated without the ETD carton count
+                stop = not starts   # without the PDF's own blocks, carton lines can't be allocated without the ETD count
                 continue
             found.add(inv)
-            got, cartons = 0, []
-            while got < e['ctns'] and pos < len(rows):
-                cartons.append(rows[pos]); got += rows[pos][0]; pos += 1
+            if starts:
+                cartons = rows[starts[gi]:ends[gi]]
+            else:
+                got, cartons = 0, []
+                while got < e['ctns'] and pos < len(rows):
+                    cartons.append(rows[pos]); got += rows[pos][0]; pos += 1
             ct = sum(c[0] for c in cartons)
             kg = round(sum(c[1] for c in cartons), 3)
             cb = round(sum(c[2] for c in cartons), 3)
@@ -467,7 +497,7 @@ def run_many(pdf_paths, etd_paths, out_dir, force=False, log=print, pdf_names=No
             log(f'{pname} / {inv}: FCR {ct} ctns {kg:.3f} kg {cb:.3f} cbm | ETD {e["ctns"]} ctns '
                 f'{e["kgs"]:.3f} kg {e["cbm"]:.3f} cbm -> {status}  {made}')
             results.append((pname, inv, status, ct, kg, cb, made))
-        if pos != len(rows) and not stop:
+        if not starts and pos != len(rows) and not stop:
             log(f'!! {pname}: {len(rows) - pos} carton line(s) in the FCR were not used - check the file')
 
     for inv in etd:
