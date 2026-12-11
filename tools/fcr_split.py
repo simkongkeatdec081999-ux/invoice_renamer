@@ -190,6 +190,8 @@ def read_fcr(path):
         s = rd.pages[pi].get_contents().get_data().decode('latin1')
         blocks = [(int(m[1]), unesc(m[4])) for m in BLK.finditer(s)]
         if not blocks:
+            if '[(' not in s:                         # blank page (no text at all) - Excel sometimes leaves one
+                continue
             raise ValueError(f'Page {pi + 1}: text layout not recognised (is this the Excel-made FCR?).')
         in_data = False
         for _, t in blocks:
@@ -238,7 +240,7 @@ def read_fcr(path):
 
     # Where each invoice's carton block starts in the carton-line list: after the summary, the first
     # carton line of every block carries the block's description text (the first block starts at line 0).
-    starts, prev_txt, ent = [0], None, []
+    ent = []
     for e in ev[last_po + 1:]:
         if e[0] == 'row':
             ent.append([e[1], [e[2]]] if e[2] else None)
@@ -247,14 +249,21 @@ def read_fcr(path):
         elif ent and ent[-1]:
             ent[-1][1].append(e[1])
     ent = [x for x in ent if x]
-    for ridx, txt in ent:
-        full = ''.join(txt)
-        if full == prev_txt:
-            continue                                  # same description repeated on the next line = same block
-        starts.append(ridx)
-        prev_txt = full
-    if len(starts) != len(inv_groups):
-        starts = None                                 # could not split the carton list by itself -> ETD counts decide
+    ent = [(ridx, ''.join(txt)) for ridx, txt in ent]
+    starts = None
+    # 1st try: every carton line carrying description text starts its own block;
+    # 2nd try: identical text repeated on consecutive lines = one block (the number of blocks must equal
+    # the number of invoice groups either way, otherwise the ETD carton counts decide)
+    for merge in (False, True):
+        cand, prev_txt = [0], None
+        for ridx, full in ent:
+            if merge and full == prev_txt:
+                continue
+            cand.append(ridx)
+            prev_txt = full
+        if len(cand) == len(inv_groups):
+            starts = cand
+            break
     return dict(reader=rd, rows=rows, groups=inv_groups, total=total_line, receipt=receipt or 'FCR',
                 starts=starts)
 
@@ -397,6 +406,8 @@ def _resolve_invoice(ids, etd):
     """No INV.NO. in the PDF text -> find the invoice by PO#, then article, then customer order."""
     cands = list(etd)
     for key, field in (('po', 'pos'), ('art', 'arts'), ('order', 'orders')):
+        if key != 'po' and ids.get('po'):
+            break               # a PO that is in no ETD is a different invoice - an article/order hit would be a false match
         if ids.get(key):
             hit = [i for i in cands if ids[key] in etd[i][field]]
             if len(hit) == 1:
